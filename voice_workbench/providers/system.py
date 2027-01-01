@@ -18,6 +18,7 @@ from ..audio import atomic_copy, wav_info
 from ..base import TTSProvider
 from ..models import (AudioArtifact, CancelledError, ModelSpec, OptionSpec,
                       ProviderError, SynthesisRequest, VoiceSpec)
+from ..subprocess_utils import hidden_process_flags, run_hidden
 
 
 class SystemProvider(TTSProvider):
@@ -56,7 +57,7 @@ class SystemProvider(TTSProvider):
             "ConvertTo-Json -InputObject $items -Compress -Depth 3 } finally {$s.Dispose()}"
         )
         try:
-            proc = subprocess.run(
+            proc = run_hidden(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                 capture_output=True, timeout=20, check=False,
             )
@@ -104,7 +105,7 @@ class SystemProvider(TTSProvider):
             if request.voice_id and request.voice_id != "auto":
                 args += ["-Voice", request.voice_id]
             progress(10, "正在调用本机离线语音引擎…")
-            creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            creation = hidden_process_flags()
             try:
                 proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creation)
             except OSError as exc:

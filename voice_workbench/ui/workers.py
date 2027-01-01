@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -29,7 +28,7 @@ class SynthesisWorker(QThread):
         self.request = request
         self.preview = preview
         self.cancel_event = threading.Event()
-        self.preview_dir = Path(tempfile.gettempdir()) / "voice_workbench_previews"
+        self.preview_dir = Path(service.settings.preview_dir).expanduser()
 
     def cancel(self) -> None:
         self.cancel_event.set()

@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 output/
+/preview/
 *.wav
 *.mp3
 *.ogg
@@ -15,3 +16,5 @@ config.json
 *.part
 *.tmp
 .smoke_data/
+/build/
+/dist/

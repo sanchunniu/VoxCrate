@@ -5,15 +5,20 @@ from __future__ import annotations
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QPlainTextEdit, QProgressBar, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QProgressBar,
+    QVBoxLayout, QWidget,
 )
 
 from ...models import ProviderError, SynthesisRequest
 from ...service import WorkbenchService
+from ..controls import (
+    TouchCheckBox as QCheckBox, TouchComboBox as QComboBox, TouchDoubleSpinBox as QDoubleSpinBox,
+    TouchScrollArea as QScrollArea, TouchSpinBox as QSpinBox,
+)
 from ..widgets import (
-    Card, Divider, Notice, PageHeader, PlayerBar, button, fill_model_combo,
-    fill_provider_combo, fill_voice_combo, label, show_error,
+    Card, Divider, Notice, PageHeader, PlayerBar, ResponsiveColumns, TOUCH_TARGET,
+    button, enable_touch_scroll, fill_model_combo, fill_provider_combo,
+    fill_voice_combo, label, show_error,
 )
 from ..workers import SynthesisWorker
 
@@ -42,25 +47,30 @@ class StudioPage(QWidget):
         self._build_ui()
         self._load_initial()
 
+    def resizeEvent(self, event) -> None:  # noqa: N802 — Qt override name
+        super().resizeEvent(event)
+        # A laptop at 150% scaling has about 700 logical pixels of height.
+        # Give the editor a smaller floor there so the whole script desk,
+        # including its action buttons, fits without hiding behind the player.
+        # Leave a little more room on 150%-scaled laptop screens (about
+        # 650 logical pixels): with the navigation rail collapsed, the
+        # entire home page should fit without a vertical scrollbar.
+        self.editor.setMinimumHeight(140 if self.height() < 700 else 160 if self.height() < 760 else 220)
+
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 24, 32, 22)
-        root.setSpacing(14)
-        root.addWidget(PageHeader("把文字，读成好声音", "输入课文、讲稿或故事，选择喜欢的音色，剩下的交给声笺。"))
+        root.setContentsMargins(28, 20, 28, 14)
+        root.setSpacing(12)
+        root.addWidget(PageHeader("把文字，读成好声音", "输入课文、讲稿或故事，选择喜欢的音色，剩下的交给朗读仓。"))
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        body = QWidget()
-        body_layout = QHBoxLayout(body)
-        body_layout.setContentsMargins(0, 2, 2, 6)
-        body_layout.setSpacing(18)
-        scroll.setWidget(body)
+        enable_touch_scroll(scroll)
         root.addWidget(scroll, 1)
 
         # ── Left: writing desk ─────────────────────────────────────────────
         editor_card = Card(margins=(24, 21, 24, 18), spacing=11)
-        body_layout.addWidget(editor_card, 5)
         top = QHBoxLayout()
         top.setSpacing(8)
         top.addWidget(label("朗读文本", "SectionTitle"))
@@ -75,7 +85,7 @@ class StudioPage(QWidget):
         self.editor = QPlainTextEdit()
         self.editor.setObjectName("ScriptEditor")
         self.editor.setPlaceholderText("在这里写下想让学生听见的内容…\n\n可以直接粘贴课文、教案或演讲稿。")
-        self.editor.setMinimumHeight(360)
+        self.editor.setMinimumHeight(220)
         self.editor.setTabChangesFocus(True)
         self.editor.textChanged.connect(self._on_text_changed)
         editor_card.layout_.addWidget(self.editor, 1)
@@ -133,10 +143,11 @@ class StudioPage(QWidget):
         editor_card.layout_.addLayout(action_row)
 
         # ── Right: sound & model card ──────────────────────────────────────
-        right = QVBoxLayout()
-        right.setSpacing(12)
-        body_layout.addLayout(right, 3)
-        voice_card = Card(margins=(21, 19, 21, 18), spacing=10)
+        right_panel = QWidget()
+        right = QVBoxLayout(right_panel)
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(8)
+        voice_card = Card(margins=(21, 16, 21, 15), spacing=10)
         right.addWidget(voice_card)
         header_row = QHBoxLayout()
         header_row.addWidget(label("声音与模型", "SectionTitle"))
@@ -150,7 +161,7 @@ class StudioPage(QWidget):
         field.setSpacing(4)
         field.addWidget(label("语音引擎", "FieldLabel"))
         self.provider_combo = QComboBox()
-        self.provider_combo.setMinimumHeight(36)
+        self.provider_combo.setMinimumHeight(TOUCH_TARGET)
         field.addWidget(self.provider_combo)
         voice_card.layout_.addLayout(field)
 
@@ -160,14 +171,14 @@ class StudioPage(QWidget):
         model_col.setSpacing(4)
         model_col.addWidget(label("模型", "FieldLabel"))
         self.model_combo = QComboBox()
-        self.model_combo.setMinimumHeight(36)
+        self.model_combo.setMinimumHeight(TOUCH_TARGET)
         model_col.addWidget(self.model_combo)
         two_cols.addLayout(model_col, 3)
         voice_col = QVBoxLayout()
         voice_col.setSpacing(4)
         voice_col.addWidget(label("音色", "FieldLabel"))
         self.voice_combo = QComboBox()
-        self.voice_combo.setMinimumHeight(36)
+        self.voice_combo.setMinimumHeight(TOUCH_TARGET)
         self.voice_combo.setMaxVisibleItems(18)
         voice_col.addWidget(self.voice_combo)
         two_cols.addLayout(voice_col, 4)
@@ -200,12 +211,16 @@ class StudioPage(QWidget):
         self.advanced_panel.hide()
         voice_card.layout_.addWidget(self.advanced_panel)
 
-        tip_card = Card(margins=(18, 14, 18, 14), spacing=5)
+        tip_card = Card(margins=(18, 10, 18, 10), spacing=5)
         tip_card.layout_.addWidget(label("让朗读更自然", "Eyebrow"))
         self.tip_text = label("在句子之间留一点停顿，适当使用逗号和句号。需要更丰富的表现力时，可以到“更多合成细节”里描述语气与场景。", "SectionHint", wrap=True)
         tip_card.layout_.addWidget(self.tip_text)
         right.addWidget(tip_card)
         right.addStretch(1)
+
+        self.columns = ResponsiveColumns(editor_card, right_panel, stretches=(5, 3),
+                                         compact_below=880, spacing=18, compact_spacing=14)
+        scroll.setWidget(self.columns)
 
         self.player = PlayerBar()
         root.addWidget(self.player)

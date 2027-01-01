@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .models import ProviderError
+from .subprocess_utils import run_hidden
 
 
 @contextmanager
@@ -103,7 +104,7 @@ def merge_audio(paths: list[Path], target: Path, fmt: str) -> None:
                 lines.append(f"file '{escaped}'")
             listing.write_text("\n".join(lines), encoding="utf-8")
             part = Path(tmp) / "merged.mp3"
-            proc = subprocess.run(
+            proc = run_hidden(
                 [ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(listing),
                  "-c", "copy", str(part)], capture_output=True, text=True, timeout=180, check=False,
             )
@@ -135,7 +136,7 @@ def audio_duration(path: Path) -> float:
     ffprobe = shutil.which("ffprobe")
     if ffprobe:
         try:
-            proc = subprocess.run(
+            proc = run_hidden(
                 [ffprobe, "-v", "error", "-show_entries", "format=duration",
                  "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
                 capture_output=True, text=True, timeout=10, check=False,
@@ -161,6 +162,6 @@ def transcode(src: Path, dst: Path, codec_args: list[str]) -> bool:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return False
-    proc = subprocess.run([ffmpeg, "-y", "-v", "error", "-i", str(src), *codec_args, str(dst)],
-                          capture_output=True, timeout=120, check=False)
+    proc = run_hidden([ffmpeg, "-y", "-v", "error", "-i", str(src), *codec_args, str(dst)],
+                      capture_output=True, timeout=120, check=False)
     return proc.returncode == 0 and dst.exists()

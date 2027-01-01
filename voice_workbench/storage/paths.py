@@ -1,7 +1,15 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+
+def app_root_dir() -> Path:
+    """Portable application folder (the EXE folder in a frozen build)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
 
 
 def data_dir() -> Path:
@@ -19,4 +27,8 @@ def data_dir() -> Path:
 
 
 def default_output_dir() -> Path:
-    return Path.cwd() / "output" / "workbench"
+    return app_root_dir() / "output"
+
+
+def default_preview_dir() -> Path:
+    return app_root_dir() / "preview"

@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .paths import data_dir, default_output_dir
+from .paths import data_dir, default_output_dir, default_preview_dir
 
 
 @dataclass
@@ -17,11 +17,13 @@ class AppSettings:
     models: dict[str, str] = field(default_factory=dict)
     options: dict[str, dict[str, Any]] = field(default_factory=dict)
     output_dir: str = field(default_factory=lambda: str(default_output_dir()))
+    preview_dir: str = field(default_factory=lambda: str(default_preview_dir()))
     auto_play: bool = True
     save_history: bool = True
     last_text: str = ""
     window_width: int = 1360
     window_height: int = 860
+    sidebar_collapsed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -47,10 +49,10 @@ class AppSettings:
         known = set(cls.__dataclass_fields__)
         data = {k: v for k, v in raw.items() if k in known}
         # Type hardening for hand-edited JSON.
-        for key in ("provider_id", "output_dir", "last_text"):
+        for key in ("provider_id", "output_dir", "preview_dir", "last_text"):
             if key in data and not isinstance(data[key], str):
                 data.pop(key)
-        for key in ("auto_play", "save_history"):
+        for key in ("auto_play", "save_history", "sidebar_collapsed"):
             if key in data and not isinstance(data[key], bool):
                 data.pop(key)
         for key in ("voices", "models"):
@@ -58,6 +60,16 @@ class AppSettings:
                 data.pop(key)
         if "options" in data and not isinstance(data["options"], dict):
             data.pop("options")
+        for key in ("output_dir", "preview_dir"):
+            if key in data and not data[key].strip():
+                data.pop(key)
+        # 1.1 never had a preview_dir. Its default output folder ended in
+        # output/workbench; move only that untouched default to the new
+        # portable output/ directory, leaving any custom folder alone.
+        if "preview_dir" not in raw and "output_dir" in data:
+            old_default = Path(data["output_dir"]).expanduser()
+            if old_default.parts[-2:] == ("output", "workbench"):
+                data["output_dir"] = str(default_output_dir())
         return cls(**data)
 
 

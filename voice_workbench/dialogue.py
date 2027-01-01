@@ -14,6 +14,7 @@ from .audio import audio_duration, merge_wavs, write_wav_bytes
 from .base import ProgressFn
 from .models import AudioArtifact, CancelledError, HistoryEntry, ProviderError, SynthesisRequest
 from .service import WorkbenchService
+from .subprocess_utils import run_hidden
 from .textutil import parse_role_script
 
 
@@ -34,7 +35,7 @@ def _normalize_to_wav(source: Path, target: Path) -> None:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise ProviderError("多角色合并需要 FFmpeg。", "请安装 FFmpeg 并重新启动工作台，或使用单角色批量导出。")
-    proc = subprocess.run(
+    proc = run_hidden(
         [ffmpeg, "-y", "-v", "error", "-i", str(source), "-ar", "24000", "-ac", "1",
          "-c:a", "pcm_s16le", str(target)], capture_output=True, text=True, timeout=180, check=False,
     )

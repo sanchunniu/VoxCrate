@@ -1,4 +1,4 @@
-"""Offline checks for 声笺's core and its Qt integration.
+"""Offline checks for VoxCrate's core and its Qt integration.
 
 No provider credentials are required and no network requests are sent.
 """
@@ -8,9 +8,11 @@ from __future__ import annotations
 import os
 import tempfile
 import threading
+import time
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -116,13 +118,13 @@ class ServiceTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_short_synthesis_saves_history_and_artifact(self) -> None:
-        request = SynthesisRequest("fake", "你好，声笺。", "fake-voice", "fake-wav", {})
+        request = SynthesisRequest("fake", "你好，朗读仓。", "fake-voice", "fake-wav", {})
         artifact = self.service.synthesize(request)
         self.assertTrue(artifact.path.exists())
         self.assertGreater(artifact.size_bytes, 0)
         self.assertAlmostEqual(artifact.duration_seconds, 0.08, places=2)
         self.assertEqual(len(self.service.history.list()), 1)
-        self.assertEqual(self.service.history.list()[0].text, "你好，声笺。")
+        self.assertEqual(self.service.history.list()[0].text, "你好，朗读仓。")
         saved = self.root / "另存为.wav"
         from voice_workbench.audio import atomic_copy
         atomic_copy(artifact.path, saved)
@@ -208,6 +210,34 @@ class ServiceTests(unittest.TestCase):
         self.assertAlmostEqual(audio_duration(results[0].path), 0.68, places=2)
         self.assertEqual(len(self.service.history.list()), 1)
 
+    def test_preview_worker_uses_configured_folder_without_history(self) -> None:
+        from voice_workbench.ui.workers import SynthesisWorker
+        preview_dir = self.root / "custom_preview"
+        self.service.settings.preview_dir = str(preview_dir)
+        request = SynthesisRequest("fake", "试听测试", "fake-voice", "fake-wav", {})
+        worker = SynthesisWorker(self.service, request, preview=True)
+        results = []
+        worker.succeeded.connect(results.append)
+        worker.run()
+        self.assertEqual(len(results), 1)
+        artifact = results[0]
+        self.assertEqual(artifact.path.parent.resolve(), preview_dir.resolve())
+        self.assertTrue(artifact.path.name.startswith("试听_"))
+        self.assertTrue(artifact.path.is_file())
+        self.assertEqual(self.service.history.list(), [])
+
+    def test_hidden_subprocess_helper_sets_windows_flag(self) -> None:
+        from voice_workbench.subprocess_utils import run_hidden
+        with patch("voice_workbench.subprocess_utils.subprocess.run") as run:
+            run.return_value = "ok"
+            result = run_hidden(["ffmpeg", "-version"], capture_output=True)
+        self.assertEqual(result, "ok")
+        kwargs = run.call_args.kwargs
+        if os.name == "nt":
+            self.assertTrue(kwargs["creationflags"] & 0x08000000)
+        else:
+            self.assertNotIn("creationflags", kwargs)
+
 
 class GuiTests(unittest.TestCase):
     @classmethod
@@ -224,6 +254,7 @@ class GuiTests(unittest.TestCase):
         registry = ProviderRegistry()
         registry._providers["fake"] = FakeProvider()
         settings = AppSettings(provider_id="fake", output_dir=str(self.root / "audio"),
+                               preview_dir=str(self.root / "preview"),
                                auto_play=False, last_text="")
         self.service = WorkbenchService(
             registry=registry, secrets=SecretStore(),
@@ -292,6 +323,213 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(len(self.window.history._all_entries), 1)
         self.assertEqual(self.window.history._all_entries[0].id, self.service.history.list()[0].id)
         self.assertEqual(artifact.provider_id, "fake")
+
+    def test_window_icon_adapts_and_keeps_player_info_visible(self) -> None:
+        from voice_workbench.ui.main_window import COLLAPSED_SIDEBAR, WIDE_SIDEBAR
+        from voice_workbench.ui.controls import TouchScrollArea
+        self.assertFalse(self.window.windowIcon().isNull())
+        self.assertFalse(self.window.brand_icon.pixmap().isNull())
+        self.window.resize(1500, 950)
+        self.app.processEvents()
+        self.assertEqual(self.window.sidebar.width(), WIDE_SIDEBAR)
+        self.assertFalse(self.window._sidebar_collapsed)
+        self.window._toggle_sidebar()
+        self.app.processEvents()
+        self.assertTrue(self.window._sidebar_collapsed)
+        self.assertEqual(self.window.sidebar.width(), COLLAPSED_SIDEBAR)
+        self.assertFalse(self.window.brand_name.isVisible())
+        self.window._toggle_sidebar()
+        self.app.processEvents()
+        self.assertFalse(self.window._sidebar_collapsed)
+        self.assertTrue(self.window.brand_name.isVisible())
+        self.window.resize(900, 500)
+        self.app.processEvents()
+        self.assertTrue(self.window._sidebar_collapsed)
+        self.assertEqual(self.window.sidebar.width(), COLLAPSED_SIDEBAR)
+        player = self.window.studio.player
+        for widget in (
+            player.play_button, player.save_button, player.open_button,
+        ):
+            self.assertGreaterEqual(widget.height(), 44)
+        self.assertTrue(player.title_label.isVisible())
+        self.assertGreater(player.title_label.width(), 0)
+        self.assertGreater(player.subtitle_label.width(), 0)
+        # On a 1366x768 laptop at 150% scaling the app gets about
+        # 1264x656 logical pixels. With the compact rail, the home page
+        # should fit completely, not hide its last row behind a scrollbar.
+        self.window.resize(1264, 656)
+        self.window.navigate("studio")
+        self.app.processEvents()
+        self.app.processEvents()
+        self.assertTrue(self.window._sidebar_collapsed)
+        scroll = self.window.studio.findChild(TouchScrollArea)
+        self.assertEqual(scroll.verticalScrollBar().maximum(), 0)
+
+    def test_library_reflows_cards_after_hidden_resize(self) -> None:
+        from voice_workbench.ui.pages.library import LibraryPage
+        page = LibraryPage(self.service)
+        page.hide()
+        page.resize(1040, 700)
+        page._update_columns(force=True)
+        self.assertEqual(page._columns, 3)
+        page.resize(760, 700)
+        page._update_columns(force=True)
+        self.assertEqual(page._columns, 2)
+        page.show()
+        self.app.processEvents()
+        self.app.processEvents()
+        self.assertEqual(page._columns, 2)
+        # The grid must use the new two-column layout, not just remember
+        # the new count while leaving cards in old rows/columns.
+        for index, card in enumerate(page._cards[:3]):
+            row, column, _row_span, _column_span = page.grid.getItemPosition(
+                page.grid.indexOf(card)
+            )
+            self.assertEqual((row, column), (index // 2, index % 2))
+        page.close()
+        page.deleteLater()
+        self.app.processEvents()
+
+    def test_brand_and_custom_touch_controls(self) -> None:
+        from voice_workbench import APP_AUTHOR, APP_NAME, BILIBILI_URL, PROJECT_URL, __version__
+        from voice_workbench.ui.controls import (
+            NavButton, SidebarToggleButton, TouchCheckBox, TouchComboBox,
+            TouchDoubleSpinBox, TouchScrollArea, TransportButton,
+        )
+        self.assertTrue(APP_NAME.startswith("朗读仓 VoxCrate"))
+        self.assertIn("VoxCrate", self.window.windowTitle())
+        self.assertNotIn("声笺", self.window.windowTitle())
+        self.assertEqual(__version__, "1.0.0")
+        self.assertEqual(APP_AUTHOR, "三春牛-创客")
+        self.assertEqual(BILIBILI_URL, "https://space.bilibili.com/650793568")
+        self.assertEqual(PROJECT_URL, "https://github.com/sanchunniu/VoxCrate")
+        self.assertTrue(all(isinstance(button, NavButton) for button in self.window.nav_buttons.values()))
+        self.assertIsInstance(self.window.sidebar_toggle, SidebarToggleButton)
+        self.assertIsInstance(self.window.studio.findChild(TouchScrollArea), TouchScrollArea)
+        self.assertIsInstance(self.window.studio.provider_combo, TouchComboBox)
+        studio = self.window.studio
+        studio.provider_combo.setCurrentIndex(studio.provider_combo.findData("volc"))
+        self.app.processEvents()
+        speed = self.window.studio._option_widgets["speed"][1]
+        self.assertIsInstance(speed, TouchDoubleSpinBox)
+        self.assertGreaterEqual(self.window.studio.provider_combo.height(), 44)
+        self.assertIsInstance(self.window.settings.auto_play, TouchCheckBox)
+        self.assertGreaterEqual(self.window.settings.auto_play.sizeHint().height(), 44)
+        self.assertIsInstance(self.window.studio.player.play_button, TransportButton)
+        self.assertIsInstance(self.window.history.player.play_button, TransportButton)
+        # The controls paint themselves; none should be blank at their real size.
+        for widget in (self.window.nav_buttons["studio"], self.window.studio.provider_combo,
+                       self.window.settings.auto_play, speed, self.window.studio.player.play_button):
+            pixmap = widget.grab()
+            self.assertFalse(pixmap.isNull())
+            self.assertGreater(pixmap.width(), 16)
+            self.assertGreater(pixmap.height(), 16)
+
+    def test_touch_drag_uses_page_scroll_instead_of_pressing_combo(self) -> None:
+        from PyQt6.QtCore import QEvent, QPointF, Qt
+        from PyQt6.QtGui import QMouseEvent
+        from PyQt6.QtWidgets import QApplication
+        from voice_workbench.ui.controls import TouchScrollArea
+        self.window.resize(900, 600)
+        self.app.processEvents()
+        self.app.processEvents()
+        studio = self.window.studio
+        area = studio.findChild(TouchScrollArea)
+        bar = area.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        bar.setValue(0)
+        combo = studio.provider_combo
+        provider_before = combo.currentData()
+        local = QPointF(combo.width() / 2, combo.height() / 2)
+        global_pos = QPointF(combo.mapToGlobal(combo.rect().center()))
+        def send(event_type, point, glob, button, buttons):
+            QApplication.sendEvent(combo, QMouseEvent(
+                event_type, point, glob, button, buttons, Qt.KeyboardModifier.NoModifier,
+            ))
+        send(QEvent.Type.MouseButtonPress, local, global_pos, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+        current = local
+        for _ in range(7):
+            time.sleep(0.012)
+            current = QPointF(current.x(), current.y() - 18)
+            global_pos = QPointF(global_pos.x(), global_pos.y() - 18)
+            send(QEvent.Type.MouseMove, current, global_pos, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+        dragged_to = bar.value()
+        self.assertGreater(dragged_to, 0)
+        send(QEvent.Type.MouseButtonRelease, current, global_pos, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+        self.app.processEvents()
+        self.assertEqual(combo.currentData(), provider_before)
+        self.assertIsNone(self.app.activePopupWidget())
+        # Momentum carries the short drag further down the page.
+        time.sleep(0.35)
+        self.app.processEvents()
+        self.assertGreater(bar.value(), dragged_to)
+
+    def test_directory_preferences_and_about_information(self) -> None:
+        from PyQt6.QtWidgets import QAbstractButton, QLabel
+        page = self.window.settings
+        self.window.navigate("settings")
+        self.app.processEvents()
+        self.assertEqual(page.output_edit.text(), str(self.root / "audio"))
+        self.assertEqual(page.preview_edit.text(), str(self.root / "preview"))
+        new_output = self.root / "exported"
+        new_preview = self.root / "audition"
+        page.output_edit.setText(str(new_output))
+        page.preview_edit.setText(str(new_preview))
+        page._save_preferences()
+        self.assertEqual(self.service.settings.output_dir, str(new_output))
+        self.assertEqual(self.service.settings.preview_dir, str(new_preview))
+        self.assertTrue(new_output.is_dir())
+        self.assertTrue(new_preview.is_dir())
+        about_text = "\n".join(
+            [item.text() for item in page.findChildren(QLabel)]
+            + [item.text() for item in page.findChildren(QAbstractButton)]
+        )
+        for expected in ("三春牛-创客", "1.0.0", "2027-01-01", "B站主页", "GitHub"):
+            self.assertIn(expected, about_text)
+
+    def test_history_reentry_refresh_click_and_open_location(self) -> None:
+        from voice_workbench.ui.pages.history import HistoryRow
+        from voice_workbench.ui.controls import TransportButton
+        self.window.navigate("settings")
+        request = SynthesisRequest("fake", "重进历史也应刷新", "fake-voice", "fake-wav", {})
+        artifact = self.service.synthesize(request)
+        self.window.navigate("history")
+        self.app.processEvents()
+        history = self.window.history
+        self.assertEqual(len(history._rows), 1)
+        row = history._rows[0]
+        self.assertIsInstance(row, HistoryRow)
+        self.assertIsInstance(row.play_button, TransportButton)
+        with patch.object(history.player, "load_artifact") as load:
+            row.play_button.click()
+        load.assert_called_once()
+        loaded_artifact = load.call_args.args[0]
+        self.assertEqual(Path(loaded_artifact.path), Path(artifact.path))
+        self.assertEqual(load.call_args.kwargs, {"autoplay": True, "title": "重进历史也应刷新"})
+        # "Open location" must open the containing folder directly.
+        player = history.player
+        player.artifact = artifact
+        if os.name == "nt":
+            with patch("voice_workbench.ui.widgets.os.startfile") as startfile:
+                player.open_location()
+            startfile.assert_called_once_with(str(Path(artifact.path).parent))
+        else:
+            with patch("voice_workbench.ui.widgets.QDesktopServices.openUrl") as open_url:
+                player.open_location()
+            open_url.assert_called_once()
+
+    def test_legacy_output_folder_migrates_and_preview_is_added(self) -> None:
+        legacy = {
+            "output_dir": str(self.root / "output" / "workbench"),
+            "auto_play": False,
+        }
+        settings = AppSettings.from_dict(legacy)
+        self.assertNotEqual(Path(settings.output_dir), Path(legacy["output_dir"]))
+        self.assertTrue(settings.preview_dir)
+        self.assertFalse(settings.auto_play)
+        custom = str(self.root / "my_voices")
+        self.assertEqual(AppSettings.from_dict({"output_dir": custom}).output_dir, custom)
 
 
 if __name__ == "__main__":

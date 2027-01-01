@@ -7,15 +7,19 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtMultimedia import QMediaPlayer
 from PyQt6.QtWidgets import (
-    QCheckBox, QFileDialog, QFrame, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget,
+    QFileDialog, QFrame, QHBoxLayout, QSizePolicy, QVBoxLayout,
+    QWidget,
 )
 
 from ...models import AudioArtifact, HistoryEntry
 from ...service import WorkbenchService
 from ...audio import atomic_copy
+from ..controls import TouchCheckBox as QCheckBox, TouchScrollArea as QScrollArea, TransportButton
 from ..widgets import (
-    Badge, PlayerBar, button, confirm, format_bytes, format_clock, label, show_error,
+    Badge, PageHeader, PlayerBar, button, confirm, enable_touch_scroll, format_bytes,
+    format_clock, label, show_error,
 )
 
 
@@ -29,8 +33,9 @@ class HistoryRow(QFrame):
         root = QHBoxLayout(self)
         root.setContentsMargins(16, 12, 14, 12)
         root.setSpacing(12)
-        self.play_button = button("▶", "ChipButton")
-        self.play_button.setFixedSize(42, 42)
+        self.play_button = TransportButton()
+        self.play_button.setObjectName("HistoryPlayButton")
+        self.play_button.setFixedSize(52, 52)
         self.play_button.setToolTip("在下方播放器中播放")
         root.addWidget(self.play_button)
 
@@ -38,6 +43,8 @@ class HistoryRow(QFrame):
         text_box.setSpacing(3)
         title = label(entry.text_preview or "（无文字预览）", "HistoryText")
         title.setToolTip(entry.text)
+        title.setMinimumWidth(0)
+        title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         text_box.addWidget(title)
         meta_row = QHBoxLayout()
         meta_row.setSpacing(6)
@@ -53,7 +60,11 @@ class HistoryRow(QFrame):
             entry.audio_format.upper(),
             format_bytes(entry.size_bytes),
         ]
-        meta_row.addWidget(label("  ·  ".join(details), "HistoryMeta"), 1)
+        details_label = label("  ·  ".join(details), "HistoryMeta")
+        details_label.setMinimumWidth(0)
+        details_label.setToolTip("  ·  ".join(details))
+        details_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        meta_row.addWidget(details_label, 1)
         text_box.addLayout(meta_row)
         root.addLayout(text_box, 1)
 
@@ -68,6 +79,15 @@ class HistoryRow(QFrame):
         self.delete_button = button("删除", "GhostButton")
         row_actions.addWidget(self.delete_button)
         root.addLayout(row_actions)
+
+    def set_playing(self, playing: bool) -> None:
+        self.play_button.setPlaying(playing)
+        self.play_button.setToolTip("暂停播放" if playing else "在下方播放器中播放")
+        if bool(self.property("playing")) != playing:
+            self.setProperty("playing", playing)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
 
     def artifact(self) -> AudioArtifact:
         entry = self.entry
@@ -96,19 +116,16 @@ class HistoryPage(QWidget):
         self._entries: list[HistoryEntry] = []
         self._all_entries: list[HistoryEntry] = []
         self._limit = 30
+        self._rows: list[HistoryRow] = []
+        self._active_entry_id: str | None = None
         self._build_ui()
+        self.player.player.playbackStateChanged.connect(self._on_playback_state)
         self.refresh()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 24, 32, 22)
-        root.setSpacing(14)
-        root.addWidget(widget := _heading())
-        root.addWidget(widget)  # replaced below; keeps construction explicit
-        root.removeWidget(widget)
-        widget.deleteLater()
-        # The header is a small composite (title block + utility buttons).
-        from ..widgets import PageHeader
+        root.setContentsMargins(28, 20, 28, 14)
+        root.setSpacing(12)
 
         header_row = QHBoxLayout()
         header_row.addWidget(PageHeader("历史记录", "每一次生成都留在这里。收藏喜欢的，随时再听。"), 1)
@@ -134,6 +151,7 @@ class HistoryPage(QWidget):
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setObjectName("HistoryScroll")
+        enable_touch_scroll(self.scroll)
         self.rows_widget = QWidget()
         self.rows_layout = QVBoxLayout(self.rows_widget)
         self.rows_layout.setContentsMargins(0, 0, 4, 0)
@@ -186,6 +204,7 @@ class HistoryPage(QWidget):
             if widget is not None:
                 widget.deleteLater()
         visible = self._entries[:self._limit]
+        self._rows = []
         for entry in visible:
             row = HistoryRow(entry)
             row.play_button.clicked.connect(lambda checked=False, e=entry: self._play(e))
@@ -193,6 +212,7 @@ class HistoryPage(QWidget):
             row.favorite_button.clicked.connect(lambda checked=False, e=entry: self._toggle_favorite(e))
             row.delete_button.clicked.connect(lambda checked=False, e=entry: self._delete_entry(e))
             self.rows_layout.addWidget(row)
+            self._rows.append(row)
         self.rows_layout.addStretch(1)
         filtered = self.favorites_only.isChecked()
         self.empty_state.setVisible(not self._entries)
@@ -216,6 +236,7 @@ class HistoryPage(QWidget):
         if remaining:
             self.more_button.setText(f"加载更多记录（还有 {remaining} 条）")
         self.clear_button.setEnabled(bool(self._all_entries))
+        self._sync_rows()
 
     def _toggle_favorites_only(self, _checked: bool) -> None:
         self.refresh()
@@ -229,8 +250,33 @@ class HistoryPage(QWidget):
         if not path.is_file():
             show_error(self, "找不到音频文件", "这条历史记录对应的音频可能已被移动或删除。", f"原路径：{path}")
             return
+        if (
+            self._active_entry_id == entry.id
+            and self.player.artifact is not None
+            and Path(self.player.artifact.path) == path
+        ):
+            if self.player.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                if self.player.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState:
+                    self.player.player.setPosition(0)
+                self.player.toggle()
+            else:
+                self.player.toggle()
+            self._sync_rows()
+            return
+        self._active_entry_id = entry.id
         artifact = HistoryRow(entry).artifact()
-        self.player.load_artifact(artifact, autoplay=True)
+        self.player.load_artifact(artifact, autoplay=True, title=entry.text.strip() or entry.text_preview)
+        self._sync_rows()
+
+    def _on_playback_state(self, _state) -> None:
+        self._sync_rows()
+
+    def _sync_rows(self) -> None:
+        state = self.player.player.playbackState()
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        for row in self._rows:
+            is_active = row.entry.id == self._active_entry_id and playing
+            row.set_playing(is_active)
 
     def _save_entry(self, entry: HistoryEntry) -> None:
         source = Path(entry.path)
@@ -238,7 +284,7 @@ class HistoryPage(QWidget):
             show_error(self, "找不到音频文件", "这条历史记录对应的音频可能已被移动或删除。", f"原路径：{source}")
             return
         suffix = entry.audio_format or source.suffix.lstrip(".")
-        suggested_name = f"声笺_{_safe_stem(entry.text_preview or '朗读')}.{suffix}"
+        suggested_name = f"朗读仓_{_safe_stem(entry.text_preview or '朗读')}.{suffix}"
         destination, _ = QFileDialog.getSaveFileName(
             self, "另存为音频", str(source.parent / suggested_name), f"{suffix.upper()} 音频 (*.{suffix})",
         )
@@ -262,6 +308,10 @@ class HistoryPage(QWidget):
         if not confirm(self, "删除历史记录", "将移除这条记录，但磁盘上的音频文件会保留。", "删除"):
             return
         self.service.history.delete(entry.id)
+        if entry.id == self._active_entry_id:
+            self.player.stop()
+            self.player.artifact = None
+            self._active_entry_id = None
         self.refresh()
 
     def _clear_history(self) -> None:
@@ -271,6 +321,15 @@ class HistoryPage(QWidget):
         ):
             return
         self.service.history.clear(keep_favorites=True)
+        if self._active_entry_id and (self.player.artifact is None or not any(
+            item.id == self._active_entry_id for item in self.service.history.list(limit=500)
+        )):
+            self.player.stop()
+            self.player.artifact = None
+            self._active_entry_id = None
+        self.refresh()
+
+    def on_shown(self) -> None:
         self.refresh()
 
     def shutdown(self) -> None:

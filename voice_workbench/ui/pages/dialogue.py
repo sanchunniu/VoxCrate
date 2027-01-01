@@ -7,17 +7,17 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QComboBox, QFrame, QHBoxLayout, QLineEdit, QPlainTextEdit, QProgressBar,
-    QScrollArea, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QLineEdit, QPlainTextEdit, QProgressBar, QVBoxLayout, QWidget,
 )
 
 from ...dialogue import DialogueRole
 from ...models import ProviderError
 from ...service import WorkbenchService
 from ...textutil import parse_role_script
+from ..controls import TouchComboBox as QComboBox, TouchScrollArea as QScrollArea
 from ..widgets import (
-    Card, Notice, PageHeader, PlayerBar, button, fill_provider_combo,
-    fill_voice_combo, label,
+    Card, Notice, PageHeader, PlayerBar, ResponsiveColumns, TOUCH_TARGET,
+    button, enable_touch_scroll, fill_provider_combo, fill_voice_combo, label,
 )
 from ..workers import DialogueWorker
 
@@ -56,11 +56,13 @@ class RoleRow(QFrame):
         choices = QVBoxLayout()
         choices.setSpacing(6)
         self.provider_combo = QComboBox()
+        self.provider_combo.setMinimumHeight(TOUCH_TARGET)
         self.provider_combo.setToolTip("这个角色使用的语音引擎")
         fill_provider_combo(self.provider_combo, service.registry.all(), service.settings.provider_id)
         self.provider_combo.currentIndexChanged.connect(self._provider_changed)
         choices.addWidget(self.provider_combo)
         self.voice_combo = QComboBox()
+        self.voice_combo.setMinimumHeight(TOUCH_TARGET)
         self.voice_combo.setToolTip("这个角色使用的音色")
         choices.addWidget(self.voice_combo)
         col.addLayout(choices)
@@ -107,15 +109,20 @@ class DialoguePage(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 24, 32, 22)
-        root.setSpacing(13)
-        root.addWidget(PageHeader("多角色对话", "为不同角色分配不同音色，把课文、短剧或课堂示范变成一段自然的对话朗读。"))
-        body = QHBoxLayout()
-        body.setSpacing(18)
-        root.addLayout(body, 1)
+        root.setContentsMargins(28, 20, 28, 14)
+        root.setSpacing(12)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        enable_touch_scroll(scroll)
+        root.addWidget(scroll, 1)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 4, 2)
+        content_layout.setSpacing(12)
+        content_layout.addWidget(PageHeader("多角色对话", "为不同角色分配不同音色，把课文、短剧或课堂示范变成一段自然的对话朗读。"))
 
         script_card = Card(margins=(24, 20, 24, 18), spacing=9)
-        body.addWidget(script_card, 5)
         top = QHBoxLayout()
         top.addWidget(label("对话脚本", "SectionTitle"))
         top.addStretch(1)
@@ -126,7 +133,7 @@ class DialoguePage(QWidget):
         self.editor = QPlainTextEdit()
         self.editor.setObjectName("ScriptEditor")
         self.editor.setPlaceholderText("老师：同学们好，今天我们来学习……\n学生：老师好！\n老师：请翻开课本。")
-        self.editor.setMinimumHeight(300)
+        self.editor.setMinimumHeight(200)
         self.editor.textChanged.connect(self._on_text_changed)
         script_card.layout_.addWidget(self.editor, 1)
         tools = QHBoxLayout()
@@ -143,7 +150,6 @@ class DialoguePage(QWidget):
         script_card.layout_.addWidget(self.hint_label)
 
         cast_card = Card(margins=(20, 18, 20, 18), spacing=8)
-        body.addWidget(cast_card, 3)
         cast_top = QHBoxLayout()
         cast_top.addWidget(label("角色与声音", "SectionTitle"))
         cast_top.addStretch(1)
@@ -154,6 +160,8 @@ class DialoguePage(QWidget):
         self.role_scroll = QScrollArea()
         self.role_scroll.setWidgetResizable(True)
         self.role_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.role_scroll.setMinimumHeight(186)
+        enable_touch_scroll(self.role_scroll)
         self.role_host = QWidget()
         self.role_layout = QVBoxLayout(self.role_host)
         self.role_layout.setContentsMargins(0, 0, 3, 0)
@@ -173,7 +181,6 @@ class DialoguePage(QWidget):
         cast_card.layout_.addWidget(self.error_notice)
 
         status_card = Card(margins=(18, 12, 18, 12), spacing=5)
-        root.addWidget(status_card)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setTextVisible(False)
@@ -181,6 +188,12 @@ class DialoguePage(QWidget):
         status_card.layout_.addWidget(self.progress)
         self.status_label = label("先把右侧角色名写进脚本，再开始生成。", "Tiny", wrap=True)
         status_card.layout_.addWidget(self.status_label)
+        self.columns = ResponsiveColumns(script_card, cast_card, stretches=(5, 3),
+                                         compact_below=880, spacing=18, compact_spacing=14)
+        content_layout.addWidget(self.columns, 1)
+        content_layout.addWidget(status_card)
+        scroll.setWidget(content)
+        self.scroll = scroll
         self.player = PlayerBar()
         root.addWidget(self.player)
 

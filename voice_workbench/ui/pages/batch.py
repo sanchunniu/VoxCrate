@@ -7,15 +7,16 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QComboBox, QFileDialog, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar,
-    QVBoxLayout, QWidget,
+    QFileDialog, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QVBoxLayout, QWidget,
 )
 
 from ...models import SynthesisRequest
 from ...service import WorkbenchService
+from ..controls import TouchComboBox as QComboBox, TouchScrollArea as QScrollArea
 from ..widgets import (
-    Card, Notice, PageHeader, PlayerBar, button, fill_model_combo,
-    fill_provider_combo, fill_voice_combo, label,
+    Card, Notice, PageHeader, PlayerBar, ResponsiveColumns, TOUCH_TARGET,
+    button, enable_touch_scroll, fill_model_combo, fill_provider_combo,
+    fill_voice_combo, label,
 )
 from ..workers import BatchWorker
 
@@ -43,15 +44,20 @@ class BatchPage(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 24, 32, 22)
-        root.setSpacing(13)
-        root.addWidget(PageHeader("批量合成", "每一行是一段独立音频。适合按课、按段落或按要点快速生成一组朗读材料。"))
+        root.setContentsMargins(28, 20, 28, 14)
+        root.setSpacing(12)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        enable_touch_scroll(scroll)
+        root.addWidget(scroll, 1)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 4, 2)
+        content_layout.setSpacing(12)
+        content_layout.addWidget(PageHeader("批量合成", "每一行是一段独立音频。适合按课、按段落或按要点快速生成一组朗读材料。"))
 
-        body = QHBoxLayout()
-        body.setSpacing(18)
-        root.addLayout(body, 1)
         left = Card(margins=(24, 20, 24, 18), spacing=9)
-        body.addWidget(left, 5)
         top = QHBoxLayout()
         top.addWidget(label("脚本清单", "SectionTitle"))
         top.addStretch(1)
@@ -61,7 +67,7 @@ class BatchPage(QWidget):
         self.editor = QPlainTextEdit()
         self.editor.setObjectName("ScriptEditor")
         self.editor.setPlaceholderText("每行输入一条要合成的文本…\n\n例如：\n第一课：春天来了。小草从泥土里探出头来。\n第二课：请同学们翻开课本第十二页。")
-        self.editor.setMinimumHeight(280)
+        self.editor.setMinimumHeight(190)
         self.editor.textChanged.connect(self._on_text_changed)
         left.layout_.addWidget(self.editor, 1)
         tools = QHBoxLayout()
@@ -79,12 +85,11 @@ class BatchPage(QWidget):
         left.layout_.addWidget(self.hint_label)
 
         right = Card(margins=(22, 20, 22, 18), spacing=9)
-        body.addWidget(right, 3)
         right.layout_.addWidget(label("批量任务设置", "SectionTitle"))
         for text in ("语音引擎", "模型", "音色"):
             right.layout_.addWidget(label(text, "FieldLabel"))
             combo = QComboBox()
-            combo.setMinimumHeight(34)
+            combo.setMinimumHeight(TOUCH_TARGET)
             if text == "语音引擎":
                 self.provider_combo = combo
             elif text == "模型":
@@ -119,7 +124,6 @@ class BatchPage(QWidget):
         right.layout_.addStretch(1)
 
         bottom = Card(margins=(18, 14, 18, 14), spacing=7)
-        root.addWidget(bottom)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -130,9 +134,15 @@ class BatchPage(QWidget):
         bottom.layout_.addWidget(self.status_label)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setMaximumHeight(85)
+        self.log.setFixedHeight(76)
         self.log.setPlaceholderText("批量进度和失败原因会显示在这里。")
         bottom.layout_.addWidget(self.log)
+        self.columns = ResponsiveColumns(left, right, stretches=(5, 3),
+                                         compact_below=880, spacing=18, compact_spacing=14)
+        content_layout.addWidget(self.columns, 1)
+        content_layout.addWidget(bottom)
+        scroll.setWidget(content)
+        self.scroll = scroll
         self.player = PlayerBar()
         root.addWidget(self.player)
 

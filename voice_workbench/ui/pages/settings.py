@@ -5,21 +5,25 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from PyQt6.QtCore import QUrl, pyqtSignal
+from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-    QScrollArea, QVBoxLayout, QWidget,
+    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget,
 )
 
+from ... import APP_AUTHOR, APP_NAME, APP_VERSION_DATE, BILIBILI_URL, PROJECT_URL, __version__
 from ...service import WorkbenchService
-from ...storage.paths import data_dir
 from ...storage.secrets import SecretStoreError
-from ..widgets import Card, Divider, Notice, PageHeader, button, fill_provider_combo, label
+from ..controls import TouchCheckBox as QCheckBox, TouchComboBox as QComboBox, TouchScrollArea as QScrollArea
+from ..widgets import (
+    Card, Divider, Notice, PageHeader, TOUCH_TARGET, button, enable_touch_scroll,
+    fill_provider_combo, label,
+)
 
 
 class SettingsPage(QWidget):
     credentials_changed = pyqtSignal()
+    preferences_changed = pyqtSignal()
     navigate_requested = pyqtSignal(str)
 
     def __init__(self, service: WorkbenchService, parent: QWidget | None = None) -> None:
@@ -32,11 +36,13 @@ class SettingsPage(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 24, 32, 22)
-        root.setSpacing(14)
+        root.setContentsMargins(28, 20, 28, 14)
+        root.setSpacing(12)
         root.addWidget(PageHeader("设置与帮助", "凭据只保存在系统凭据库或环境变量中，不写入项目文件、日志或音频。"))
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        enable_touch_scroll(scroll)
         body = QWidget()
         col = QVBoxLayout(body)
         col.setContentsMargins(0, 2, 4, 8)
@@ -49,6 +55,7 @@ class SettingsPage(QWidget):
         access.layout_.addWidget(label("引擎凭据", "SectionTitle"))
         access.layout_.addWidget(label("先选择一种语音服务。火山引擎、DeepSeek、百度智能云与讯飞需要各自的凭据；系统 TTS 和 EdgeTTS 无需配置。", "SectionHint", wrap=True))
         self.provider_combo = QComboBox()
+        self.provider_combo.setMinimumHeight(TOUCH_TARGET)
         self.provider_combo.setMaximumWidth(430)
         fill_provider_combo(self.provider_combo, self.service.registry.all())
         self.provider_combo.currentIndexChanged.connect(self._load_provider)
@@ -93,6 +100,17 @@ class SettingsPage(QWidget):
         choose.clicked.connect(self._choose_output)
         out_row.addWidget(choose)
         pref.layout_.addLayout(out_row)
+        pref.layout_.addWidget(label("试听与缓存目录", "FieldLabel"))
+        preview_row = QHBoxLayout()
+        preview_row.setSpacing(8)
+        self.preview_edit = QLineEdit()
+        self.preview_edit.setPlaceholderText("用于保存试听音频与转码缓存")
+        preview_row.addWidget(self.preview_edit, 1)
+        choose_preview = button("选择文件夹…", "SecondaryButton")
+        choose_preview.clicked.connect(self._choose_preview)
+        preview_row.addWidget(choose_preview)
+        pref.layout_.addLayout(preview_row)
+        pref.layout_.addWidget(label("试听音频会写入这个目录，不会计入「我的音频」。默认放在软件目录下的 preview 文件夹。", "Tiny", wrap=True))
         self.auto_play = QCheckBox("合成完成后自动播放")
         self.save_history = QCheckBox("把成功合成的音频记入「我的音频」")
         pref.layout_.addWidget(self.auto_play)
@@ -105,6 +123,27 @@ class SettingsPage(QWidget):
         save_pref_row.addWidget(self.pref_notice, 1)
         pref.layout_.addLayout(save_pref_row)
         self.pref_notice.hide()
+
+        app_card = Card(margins=(24, 20, 24, 20), spacing=8)
+        col.addWidget(app_card)
+        app_card.layout_.addWidget(label("关于朗读仓 VoxCrate", "SectionTitle"))
+        app_card.layout_.addWidget(label(f"{APP_NAME}  ·  版本 {__version__}  ·  {APP_VERSION_DATE}", "FieldLabel"))
+        app_card.layout_.addWidget(label(
+            "一款面向教师与学生的语音合成工作台：写课文、做听读材料、生成多角色对话，也可以批量制作课堂音频。",
+            "SectionHint", wrap=True,
+        ))
+        app_card.layout_.addWidget(label(f"作者：{APP_AUTHOR}", "FieldLabel"))
+        links = QHBoxLayout()
+        links.setSpacing(8)
+        bili = button("B站主页 ↗", "GhostButton")
+        bili.clicked.connect(lambda _=False: QDesktopServices.openUrl(QUrl(BILIBILI_URL)))
+        links.addWidget(bili)
+        github = button("GitHub 仓库 ↗", "GhostButton")
+        github.clicked.connect(lambda _=False: QDesktopServices.openUrl(QUrl(PROJECT_URL)))
+        links.addWidget(github)
+        links.addStretch(1)
+        app_card.layout_.addLayout(links)
+        app_card.layout_.addWidget(label("本地保存 · 凭据隔离 · 不会将你的课文上传到本软件以外的服务器", "Tiny", wrap=True))
 
         about = Card(margins=(24, 20, 24, 20), spacing=8)
         col.addWidget(about)
@@ -222,6 +261,7 @@ class SettingsPage(QWidget):
     def load_preferences(self) -> None:
         settings = self.service.settings
         self.output_edit.setText(settings.output_dir)
+        self.preview_edit.setText(settings.preview_dir)
         self.auto_play.setChecked(settings.auto_play)
         self.save_history.setChecked(settings.save_history)
 
@@ -230,21 +270,30 @@ class SettingsPage(QWidget):
         if chosen:
             self.output_edit.setText(chosen)
 
+    def _choose_preview(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择试听与缓存文件夹", self.preview_edit.text() or str(Path.home()))
+        if chosen:
+            self.preview_edit.setText(chosen)
+
     def _save_preferences(self) -> None:
-        text = self.output_edit.text().strip()
-        if not text:
-            self.pref_notice.set_message("请填写默认保存文件夹。", "warn")
+        output_text = self.output_edit.text().strip()
+        preview_text = self.preview_edit.text().strip()
+        if not output_text or not preview_text:
+            self.pref_notice.set_message("请填写默认保存文件夹和试听缓存文件夹。", "warn")
             self.pref_notice.show()
             return
-        directory = Path(text).expanduser()
+        directory = Path(output_text).expanduser()
+        preview_directory = Path(preview_text).expanduser()
         try:
             directory.mkdir(parents=True, exist_ok=True)
+            preview_directory.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             self.pref_notice.set_message(f"无法创建保存文件夹：{exc}", "error")
             self.pref_notice.show()
             return
         settings = self.service.settings
         settings.output_dir = str(directory)
+        settings.preview_dir = str(preview_directory)
         settings.auto_play = self.auto_play.isChecked()
         settings.save_history = self.save_history.isChecked()
         try:
@@ -254,6 +303,8 @@ class SettingsPage(QWidget):
             self.pref_notice.show()
             return
         self.output_edit.setText(str(directory))
+        self.preview_edit.setText(str(preview_directory))
+        self.preferences_changed.emit()
         self.pref_notice.set_message("偏好已保存，新的合成会使用这些设置。", "info")
         self.pref_notice.show()
 

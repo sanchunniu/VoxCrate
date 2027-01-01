@@ -6,13 +6,14 @@ from dataclasses import dataclass
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QComboBox, QFrame, QGridLayout, QHBoxLayout, QLineEdit, QScrollArea, QVBoxLayout, QWidget,
+    QFrame, QGridLayout, QHBoxLayout, QLineEdit, QVBoxLayout, QWidget,
 )
 
 from ...models import ProviderError
 from ...service import WorkbenchService
+from ..controls import TouchComboBox as QComboBox, TouchScrollArea as QScrollArea
 from ..widgets import (
-    Badge, Notice, PageHeader, button, format_bytes, label, show_error,
+    Badge, Notice, PageHeader, button, enable_touch_scroll, format_bytes, label, show_error,
 )
 from ..workers import VoiceRefreshWorker
 
@@ -86,13 +87,15 @@ class LibraryPage(QWidget):
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(160)
         self._search_timer.timeout.connect(self._reset_and_rebuild)
+        self._cards: list[VoiceCard] = []
+        self._columns = 0
         self._build_ui()
         self.rebuild()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 24, 32, 22)
-        root.setSpacing(14)
+        root.setContentsMargins(28, 20, 28, 14)
+        root.setSpacing(12)
         root.addWidget(PageHeader("声音库", "从沉稳讲述到活泼童声，总有一种声音适合今天的课堂。"))
 
         toolbar = QHBoxLayout()
@@ -101,8 +104,8 @@ class LibraryPage(QWidget):
         self.search.setObjectName("SearchField")
         self.search.setPlaceholderText("搜索名称、风格、语言或音色 ID…")
         self.search.setClearButtonEnabled(True)
-        self.search.setMinimumWidth(280)
-        self.search.setMaximumWidth(410)
+        self.search.setMinimumWidth(230)
+        self.search.setMaximumWidth(380)
         self.search.textChanged.connect(self._on_search_changed)
         toolbar.addWidget(self.search)
 
@@ -110,7 +113,7 @@ class LibraryPage(QWidget):
         self.provider_filter.addItem("全部语音引擎", None)
         for provider in self.service.registry.all():
             self.provider_filter.addItem(provider.name, provider.id)
-        self.provider_filter.setMinimumWidth(210)
+        self.provider_filter.setMinimumWidth(180)
         self.provider_filter.currentIndexChanged.connect(self._reset_and_rebuild)
         toolbar.addWidget(self.provider_filter)
         self.count_label = label("", "Tiny")
@@ -131,6 +134,7 @@ class LibraryPage(QWidget):
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setObjectName("LibraryScroll")
+        enable_touch_scroll(self.scroll)
         self.container = QWidget()
         outer = QVBoxLayout(self.container)
         outer.setContentsMargins(0, 2, 4, 10)
@@ -185,14 +189,50 @@ class LibraryPage(QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+        self._cards = []
         for index, entry in enumerate(matches[:self._limit]):
             card = VoiceCard(entry, self._choose_voice)
-            self.grid.addWidget(card, index // 3, index % 3)
+            self._cards.append(card)
+        self._update_columns(force=True)
         self.empty_label.setVisible(not matches)
         remaining = max(0, len(matches) - self._limit)
         self.more_button.setVisible(remaining > 0)
         if remaining:
             self.more_button.setText(f"再看一些音色（还有 {remaining} 个）")
+
+    def _update_columns(self, force: bool = False) -> None:
+        width = self.width()
+        columns = 3 if width >= 990 else (2 if width >= 730 else 1)
+        if not force and columns == self._columns:
+            return
+        self._columns = columns
+        self._place_cards()
+
+    def _place_cards(self) -> None:
+        while self.grid.count():
+            self.grid.takeAt(0)
+        columns = max(1, self._columns)
+        for index, card in enumerate(self._cards):
+            self.grid.addWidget(card, index // columns, index % columns)
+        for column in range(3):
+            self.grid.setColumnStretch(column, 1 if column < columns else 0)
+        self.grid.invalidate()
+        self.container.updateGeometry()
+
+    def showEvent(self, event) -> None:  # noqa: N802 — Qt override name
+        super().showEvent(event)
+        # A page that was resized while hidden may still have its old grid
+        # geometry until after the first show polish pass.
+        QTimer.singleShot(0, self._reflow_if_visible)
+
+    def _reflow_if_visible(self) -> None:
+        if self.isVisible():
+            self._update_columns(force=True)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 — Qt override name
+        super().resizeEvent(event)
+        if hasattr(self, "grid"):
+            self._update_columns()
 
     def _reset_and_rebuild(self, *_args) -> None:
         self._limit = 36

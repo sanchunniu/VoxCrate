@@ -1,4 +1,4 @@
-"""Start 声笺 · 语音合成工作台."""
+"""Start 朗读仓 VoxCrate · 语音合成工作台."""
 
 from voice_workbench.app import main
 

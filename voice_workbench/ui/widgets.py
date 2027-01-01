@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtWidgets import (
-    QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton,
-    QSizePolicy, QSlider, QVBoxLayout, QWidget,
+    QAbstractScrollArea, QBoxLayout, QComboBox, QFileDialog, QFrame, QHBoxLayout,
+    QLabel, QMessageBox, QPushButton, QSizePolicy, QSlider, QVBoxLayout,
+    QWidget,
 )
 
 from ..audio import atomic_copy, playable_wav, transcode
 from ..models import AudioArtifact, ProviderError
+from .controls import TouchScrollArea, TransportButton, get_touch_controller
+
+TOUCH_TARGET = 44
 
 
 def label(text: str, name: str = "", parent: QWidget | None = None, *, wrap: bool = False) -> QLabel:
@@ -33,9 +36,81 @@ def button(text: str, name: str = "SecondaryButton", parent: QWidget | None = No
     widget = QPushButton(text, parent)
     widget.setObjectName(name)
     widget.setCursor(Qt.CursorShape.PointingHandCursor)
+    widget.setMinimumHeight(TOUCH_TARGET)
     if tip:
         widget.setToolTip(tip)
     return widget
+
+
+def enable_touch_scroll(area: QAbstractScrollArea) -> None:
+    """Register a scroll area with the workbench touch-scroll controller."""
+    if isinstance(area, TouchScrollArea):
+        return
+    get_touch_controller().register(area)
+
+
+class ResponsiveColumns(QWidget):
+    """Two side-by-side cards that stack when the page gets narrow.
+
+    The parent does not have to rebuild any widgets: only the direction and
+    stretch factors of this small layout change when the available width drops
+    below ``compact_below`` logical pixels.
+    """
+
+    def __init__(self, left: QWidget, right: QWidget, *, stretches: tuple[int, int] = (5, 3),
+                 compact_below: int = 880, spacing: int = 18, compact_spacing: int = 14,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._left = left
+        self._right = right
+        self._stretches = stretches
+        self.compact_below = compact_below
+        self._spacing = spacing
+        self._compact_spacing = compact_spacing
+        self.is_compact: bool | None = None
+        self._layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.addWidget(left)
+        self._layout.addWidget(right)
+        # Start in compact mode so a scroll area can shrink to a narrow viewport
+        # on the very first layout pass.  At desktop widths resizeEvent promotes
+        # the cards back to two columns as soon as the real width is known.
+        self._apply(True)
+
+    def _apply(self, compact: bool) -> None:
+        if compact == self.is_compact:
+            return
+        self.is_compact = compact
+        if compact:
+            self._layout.setDirection(QBoxLayout.Direction.TopToBottom)
+            self._layout.setSpacing(self._compact_spacing)
+            self._layout.setStretch(0, 0)
+            self._layout.setStretch(1, 0)
+        else:
+            self._layout.setDirection(QBoxLayout.Direction.LeftToRight)
+            self._layout.setSpacing(self._spacing)
+            self._layout.setStretch(0, self._stretches[0])
+            self._layout.setStretch(1, self._stretches[1])
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply(min(event.size().width(), self._viewport_width()) < self.compact_below)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self.refresh_layout)
+
+    def _viewport_width(self) -> int:
+        parent = self.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QAbstractScrollArea):
+                return parent.viewport().width()
+            parent = parent.parentWidget()
+        return self.width()
+
+    def refresh_layout(self) -> None:
+        width = min(self.width(), self._viewport_width())
+        self._apply(width < self.compact_below)
 
 
 class Card(QFrame):
@@ -172,7 +247,9 @@ def show_error(parent: QWidget, title: str, message: str, hint: str = "") -> Non
     if hint:
         box.setInformativeText(hint)
     box.setStandardButtons(QMessageBox.StandardButton.Ok)
-    box.button(QMessageBox.StandardButton.Ok).setText("知道了")
+    ok = box.button(QMessageBox.StandardButton.Ok)
+    ok.setText("知道了")
+    ok.setMinimumHeight(TOUCH_TARGET)
     box.exec()
 
 
@@ -182,7 +259,9 @@ def confirm(parent: QWidget, title: str, message: str, accept_text: str = "确�
     box.setWindowTitle(title)
     box.setText(message)
     confirm_button = box.addButton(accept_text, QMessageBox.ButtonRole.AcceptRole)
-    box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+    cancel_button = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+    confirm_button.setMinimumHeight(TOUCH_TARGET)
+    cancel_button.setMinimumHeight(TOUCH_TARGET)
     box.exec()
     return box.clickedButton() is confirm_button
 
@@ -195,8 +274,8 @@ class PlayerBar(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("PlayerBar")
-        self.setMinimumHeight(86)
-        self.setMaximumHeight(94)
+        self.setMinimumHeight(100)
+        self.setMaximumHeight(110)
         self.artifact: AudioArtifact | None = None
         self._source_path: Path | None = None
         self._display_title = ""
@@ -204,6 +283,7 @@ class PlayerBar(QFrame):
         self._duration_ms = 0
         self._has_loaded = False
         self._temp_paths: list[Path] = []
+        self._preview_dir: Path | None = None
 
         self.audio_output = QAudioOutput(self)
         self.audio_output.setVolume(0.85)
@@ -215,29 +295,38 @@ class PlayerBar(QFrame):
         self.player.errorOccurred.connect(self._error)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(18, 11, 18, 11)
-        layout.setSpacing(13)
-        self.play_button = QPushButton("▶")
+        layout.setContentsMargins(18, 13, 18, 13)
+        layout.setSpacing(12)
+        self.play_button = TransportButton()
         self.play_button.setObjectName("PlayButton")
-        self.play_button.setFixedSize(44, 44)
+        self.play_button.setFixedSize(58, 58)
         self.play_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.play_button.setToolTip("播放 / 暂停")
         self.play_button.clicked.connect(self.toggle)
         layout.addWidget(self.play_button)
 
-        info = QVBoxLayout()
+        info_panel = QWidget()
+        info_panel.setObjectName("PlayerInfo")
+        info_panel.setMinimumWidth(190)
+        info_panel.setMaximumWidth(260)
+        info_panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        info = QVBoxLayout(info_panel)
+        info.setContentsMargins(0, 0, 0, 0)
         info.setSpacing(2)
         self.title_label = label("准备聆听", "PlayerTitle")
         self.subtitle_label = label("生成的音频会出现在这里", "PlayerSub")
+        self.title_label.setMinimumWidth(0)
+        self.subtitle_label.setMinimumWidth(0)
         info.addWidget(self.title_label)
         info.addWidget(self.subtitle_label)
-        layout.addLayout(info)
+        layout.addWidget(info_panel)
 
         timeline = QVBoxLayout()
         timeline.setSpacing(1)
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setObjectName("PlayerSlider")
         self.slider.setRange(0, 1000)
+        self.slider.setMinimumWidth(72)
         self.slider.setEnabled(False)
         self.slider.sliderPressed.connect(self._slider_pressed)
         self.slider.sliderReleased.connect(self._slider_released)
@@ -255,6 +344,9 @@ class PlayerBar(QFrame):
         layout.addWidget(self.save_button)
         layout.addWidget(self.open_button)
         self._set_enabled(False)
+
+    def set_preview_dir(self, path: Path) -> None:
+        self._preview_dir = Path(path)
 
     def _set_enabled(self, enabled: bool) -> None:
         self.play_button.setEnabled(enabled)
@@ -299,7 +391,9 @@ class PlayerBar(QFrame):
         self._load(source, title, subtitle or path.name, autoplay, 0.0)
 
     def _transcoded_preview(self, path: Path) -> Path:
-        target = Path(tempfile.gettempdir()) / f"voice_workbench_preview_{path.stem}_{int(path.stat().st_mtime)}.wav"
+        directory = self._preview_dir or Path(tempfile.gettempdir()) / "VoxCrate"
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f"预听_{path.stem}_{int(path.stat().st_mtime)}.wav"
         if not target.exists() or target.stat().st_size <= 44:
             ok = transcode(path, target, ["-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le"])
             if not ok:
@@ -363,7 +457,7 @@ class PlayerBar(QFrame):
         self._update_time()
 
     def _state_changed(self, state) -> None:
-        self.play_button.setText("⏸" if state == QMediaPlayer.PlaybackState.PlayingState else "▶")
+        self.play_button.setPlaying(state == QMediaPlayer.PlaybackState.PlayingState)
 
     def _error(self, error, message: str = "") -> None:
         if not self._has_loaded or error == QMediaPlayer.Error.NoError:
@@ -424,7 +518,7 @@ class PlayerBar(QFrame):
             return
         if os.name == "nt":
             try:
-                subprocess.Popen(["explorer", f"/select,{original}"], shell=False)
+                os.startfile(str(original.parent))
                 return
             except OSError:
                 pass
