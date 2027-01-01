@@ -1,0 +1,5 @@
+requests>=2.31,<3
+PyQt6>=6.7,<7
+edge-tts>=7.0,<8
+websocket-client>=1.8,<2
+keyring>=25,<26

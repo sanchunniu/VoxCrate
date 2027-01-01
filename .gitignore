@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+output/
+*.wav
+*.mp3
+*.ogg
+*.opus
+*.pcm
+*.jsonl
+config.json
+.env
+.env.*
+!.env.example
+*.part
+*.tmp
+.smoke_data/
