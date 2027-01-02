@@ -23,6 +23,7 @@ class WorkbenchService:
         self.settings_store = settings or SettingsStore()
         self.history = history or HistoryStore()
         self.settings: AppSettings = self.settings_store.load()
+        self.last_history_error: str | None = None
 
     def save_settings(self) -> None:
         self.settings_store.save(self.settings)
@@ -58,13 +59,19 @@ class WorkbenchService:
         path = Path(output_path) if output_path else self.make_output_path(request)
         artifact = provider.synthesize(request, path, self.credentials(request.provider_id), progress, cancel)
         if record_history and self.settings.save_history:
-            voice = provider.get_voice(request.voice_id)
-            entry = HistoryEntry.from_artifact(artifact, provider.name, voice.name, display_text)
-            entry.options = dict(request.options)
             try:
+                try:
+                    voice_name = provider.get_voice(request.voice_id).name
+                except Exception:
+                    voice_name = request.voice_id or "默认音色"
+                entry = HistoryEntry.from_artifact(artifact, provider.name, voice_name, display_text)
+                entry.options = dict(request.options)
                 self.history.add(entry)
-            except OSError:
-                pass
+                self.last_history_error = None
+            except (OSError, ValueError, TypeError) as exc:
+                # Audio is already safely synthesized.  Report the metadata
+                # problem separately instead of throwing away the result.
+                self.last_history_error = str(exc)
         return artifact
 
     def saved_provider_voices(self) -> None:

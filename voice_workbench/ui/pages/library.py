@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QFrame, QGridLayout, QHBoxLayout, QLineEdit, QVBoxLayout, QWidget,
+    QFrame, QGridLayout, QHBoxLayout, QLineEdit, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from ...models import ProviderError
@@ -35,6 +35,8 @@ class VoiceCard(QFrame):
         super().__init__(parent)
         self.setObjectName("VoiceCard")
         self.setMinimumHeight(152)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 12)
         layout.setSpacing(5)
@@ -44,12 +46,18 @@ class VoiceCard(QFrame):
         voice = entry.voice
         name = label(voice.name, "VoiceName")
         name.setToolTip(voice.name)
+        name.setWordWrap(True)
+        name.setMinimumWidth(0)
+        name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         top.addWidget(name, 1)
         top.addWidget(Badge(SHORT_NAMES.get(provider.id, provider.name), "plain"))
         layout.addLayout(top)
 
         id_label = label(voice.id, "VoiceId")
         id_label.setToolTip(f"音色 ID：{voice.id}")
+        id_label.setWordWrap(True)
+        id_label.setMinimumWidth(0)
+        id_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         id_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(id_label)
 
@@ -57,12 +65,15 @@ class VoiceCard(QFrame):
         if voice.needs_entitlement:
             meta_bits.append("需控制台开通")
         meta = label(" · ".join(meta_bits), "VoiceDesc")
+        meta.setWordWrap(True)
         layout.addWidget(meta)
         description = voice.description or "官方支持音色"
         if len(description) > 50:
             description = description[:50] + "…"
         desc = label(description, "VoiceDesc", wrap=True)
         desc.setToolTip(voice.description or description)
+        desc.setMinimumWidth(0)
+        desc.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(desc, 1)
 
         bottom = QHBoxLayout()
@@ -119,7 +130,7 @@ class LibraryPage(QWidget):
         self.count_label = label("", "Tiny")
         toolbar.addWidget(self.count_label)
         toolbar.addStretch(1)
-        self.refresh_button = button("刷新在线音色", "SecondaryButton")
+        self.refresh_button = button("刷新音色", "SecondaryButton")
         self.refresh_button.clicked.connect(self._refresh_voices)
         self.refresh_button.hide()
         toolbar.addWidget(self.refresh_button)
@@ -182,7 +193,15 @@ class LibraryPage(QWidget):
             matches.append(entry)
         self._filtered = matches
         self.count_label.setText(f"共 {len(matches)} 个音色")
-        self.refresh_button.setVisible(provider_id in ("edge", "system"))
+        # Edge and the cloud catalogues can be reloaded.  Windows SAPI is
+        # enumerated once at startup and deliberately has no refresh button.
+        self.refresh_button.setVisible(provider_id != "system")
+        if provider_id is None:
+            self.refresh_button.setText("刷新全部音色")
+        elif provider_id == "edge":
+            self.refresh_button.setText("刷新在线音色")
+        else:
+            self.refresh_button.setText("重新加载音色")
         self.refresh_button.setEnabled(self.refresh_worker is None or not self.refresh_worker.isRunning())
         while self.grid.count():
             item = self.grid.takeAt(0)
@@ -194,6 +213,10 @@ class LibraryPage(QWidget):
             card = VoiceCard(entry, self._choose_voice)
             self._cards.append(card)
         self._update_columns(force=True)
+        # Replacing cards while a filter is being typed can leave the old
+        # deleteLater()'d widgets painted over the first layout pass.  Run one
+        # deferred placement after Qt has processed those deletions.
+        QTimer.singleShot(0, self._settle_cards)
         self.empty_label.setVisible(not matches)
         remaining = max(0, len(matches) - self._limit)
         self.more_button.setVisible(remaining > 0)
@@ -229,6 +252,11 @@ class LibraryPage(QWidget):
         if self.isVisible():
             self._update_columns(force=True)
 
+    def _settle_cards(self) -> None:
+        if self.isVisible() and self._cards:
+            self._place_cards()
+            self.grid.activate()
+
     def resizeEvent(self, event) -> None:  # noqa: N802 — Qt override name
         super().resizeEvent(event)
         if hasattr(self, "grid"):
@@ -248,30 +276,57 @@ class LibraryPage(QWidget):
 
     def _refresh_voices(self) -> None:
         provider_id = self.provider_filter.currentData()
-        if provider_id not in ("edge", "system") or (self.refresh_worker is not None and self.refresh_worker.isRunning()):
+        if provider_id == "system" or (self.refresh_worker is not None and self.refresh_worker.isRunning()):
             return
-        provider = self.service.registry.get(provider_id)
+        if provider_id is None:
+            # Bundled catalogues reload instantly.  Edge is the one live
+            # online catalogue and is fetched on the worker thread below.
+            for bundled in self.service.registry.all():
+                if bundled.id not in ("system", "edge"):
+                    try:
+                        bundled.refresh_voices()
+                    except ProviderError:
+                        pass
+            provider = self.service.registry.get("edge")
+            target_id = "all"
+        else:
+            provider = self.service.registry.get(provider_id)
+            target_id = provider_id
         self.refresh_button.setEnabled(False)
         self.refresh_button.setText("正在刷新…")
         self.notice.set_message("正在获取最新音色目录，请稍候…", "info")
         self.notice.show()
         worker = VoiceRefreshWorker(provider, parent=self)
-        worker.succeeded.connect(lambda voices, pid=provider_id: self._refresh_done(pid, len(voices)))
+        self._refreshing_provider_id = target_id
+        # Bound QObject methods are delivered on the GUI thread.  A bare
+        # lambda would run in the worker thread and could crash/Qt-drop UI work.
+        worker.succeeded.connect(self._on_refresh_succeeded)
         worker.failed.connect(self._refresh_failed)
         worker.finished.connect(worker.deleteLater)
         self.refresh_worker = worker
         worker.start()
 
+    def _on_refresh_succeeded(self, voices) -> None:
+        self._refresh_done(str(self._refreshing_provider_id), len(voices))
+
     def _refresh_done(self, provider_id: str, count: int) -> None:
         self.refresh_worker = None
-        self.refresh_button.setText("刷新在线音色")
-        self.notice.set_message(f"音色目录已刷新，共 {count} 个可用音色。", "info")
+        labels = {"edge": "刷新在线音色", "all": "刷新全部音色"}
+        self.refresh_button.setText(labels.get(provider_id, "重新加载音色"))
+        if provider_id == "all":
+            message = f"其他引擎已重新载入，Edge 在线音色已刷新（{count} 个）。"
+        else:
+            verb = "在线音色目录已刷新" if provider_id == "edge" else "已重新载入音色目录"
+            message = f"{verb}，共 {count} 个可用音色。"
+        self.notice.set_message(message, "info")
         self.voices_refreshed.emit(provider_id)
         self.rebuild()
 
     def _refresh_failed(self, message: str, hint: str) -> None:
         self.refresh_worker = None
-        self.refresh_button.setText("刷新在线音色")
+        provider_id = str(getattr(self, "_refreshing_provider_id", "") or "")
+        labels = {"edge": "刷新在线音色", "all": "刷新全部音色"}
+        self.refresh_button.setText(labels.get(provider_id, "重新加载音色"))
         self.notice.set_message(message + (" " + hint if hint else ""), "warn")
         self.rebuild()
 

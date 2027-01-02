@@ -24,6 +24,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.version:
         print(f"{APP_NAME} {__version__}")
         return 0
+    # Acquire the single-instance guard before Qt is imported or any splash
+    # window can appear.  A second launch simply returns and exits silently.
+    from .single_instance import SingleInstance
+
+    guard = SingleInstance()
+    if not guard.acquire():
+        return 0
+    try:
+        return _run_gui()
+    finally:
+        guard.release()
+
+
+def _run_gui() -> int:
+    from . import APP_NAME
+
     if os.name == "nt":
         # This must happen before Qt (or any visible window) initialises.  With
         # a stable AppUserModelID Windows groups the process under VoxCrate and
@@ -41,8 +57,6 @@ def main(argv: list[str] | None = None) -> int:
     except ImportError:
         print("缺少 PyQt6。请先执行：python -m pip install -r requirements.txt", file=sys.stderr)
         return 2
-    from .service import WorkbenchService
-    from .ui.main_window import MainWindow
     from .ui.theme import apply_theme
     from .resources import app_icon, resource_path
 
@@ -58,12 +72,35 @@ def main(argv: list[str] | None = None) -> int:
     app.setDesktopFileName("VoxCrate")
     app.setWindowIcon(app_icon())
     apply_theme(app)
+    loading = None
+    window = None
     try:
+        # First paint is a small branded loading window.  The heavier catalog
+        # and page construction below can take several seconds on a laptop,
+        # so the user sees immediate feedback instead of a blank desktop.
+        from .ui.loading import LoadingWindow
+
+        loading = LoadingWindow()
+        loading.show()
+        app.processEvents()
+        loading.set_progress(18, "正在加载语音引擎与音色目录…")
+        app.processEvents()
+        from .service import WorkbenchService
+
         service = WorkbenchService()
+        loading.set_progress(54, "正在准备朗读界面与播放器…")
+        app.processEvents()
+        from .ui.main_window import MainWindow
+
         window = MainWindow(service)
+        loading.set_progress(94, "即将准备就绪…")
+        app.processEvents()
     except Exception as exc:
+        if loading is not None:
+            loading.close()
         QMessageBox.critical(None, "朗读仓启动失败", f"初始化工作台时出错：{type(exc).__name__}: {exc}")
         return 1
+    assert window is not None
     window.show()
     native_icon_handles: list[int] = []
     if os.name == "nt":
@@ -95,6 +132,10 @@ def main(argv: list[str] | None = None) -> int:
             window._native_taskbar_icons = native_icon_handles
         except (AttributeError, OSError, ctypes.ArgumentError):
             pass
+    if loading is not None:
+        loading.set_progress(100, "准备就绪")
+        app.processEvents()
+        loading.close()
     return app.exec()
 
 

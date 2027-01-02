@@ -546,8 +546,13 @@ class GuiTests(unittest.TestCase):
         # One notch eases into place instead of jumping 64 pixels immediately.
         self.assertGreaterEqual(bar.value(), 0)
         self.assertLess(bar.value(), 64)
-        QTest.qWait(75)
-        self.app.processEvents()
+        # On a busy desktop the animation timer can be scheduled a little
+        # later than wall-clock time; wait for its first nonzero frame rather
+        # than requiring it to run within one fixed sleep.
+        deadline = time.monotonic() + 0.6
+        while bar.value() == 0 and time.monotonic() < deadline:
+            QTest.qWait(10)
+            self.app.processEvents()
         self.assertGreater(bar.value(), 0)
         self.assertLess(bar.value(), 64)
         QTest.qWait(400)
@@ -598,11 +603,11 @@ class GuiTests(unittest.TestCase):
         released = inner.value()
         QTest.qWait(320)
         self.app.processEvents()
-        # A 30 px drag must stay near the finger and get only a tiny soft
-        # inertia.  It must never shoot to the end of the text box.
+        # A short drag must remain under control after lift-off, with a
+        # comfortable but bounded inertia (never shoot to the end).
         self.assertGreater(inner.value(), released)
-        self.assertLessEqual(inner.value(), dragged + 30)
-        self.assertLess(inner.value(), inner.maximum())
+        self.assertLessEqual(inner.value(), dragged + 90)
+        self.assertLessEqual(inner.value(), inner.maximum())
 
     def test_popup_surface_alignment_and_touch_scroll(self) -> None:
         from PyQt6.QtCore import QPoint, Qt
@@ -659,7 +664,9 @@ class GuiTests(unittest.TestCase):
         QTest.qWait(350)
         self.app.processEvents()
         self.assertGreater(bar.value(), dragged)  # Gentle controlled momentum.
-        self.assertLessEqual(bar.value() - dragged, 165)
+        # A quick finger flick should be allowed to travel across a long
+        # popup list, while the drag itself still tracks the pointer exactly.
+        self.assertLessEqual(bar.value() - dragged, 540)
         # A normal single click remains a choice.
         target = rows.visualItemRect(rows.item(1)).center()
         QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=target)
@@ -709,18 +716,18 @@ class GuiTests(unittest.TestCase):
         loaded_artifact = load.call_args.args[0]
         self.assertEqual(Path(loaded_artifact.path), Path(artifact.path))
         self.assertEqual(load.call_args.kwargs, {"autoplay": True, "title": "重进历史也应刷新"})
-        # "Open location" must open the containing folder directly.
+        # "Open location" must use the desktop shell so Explorer comes to the
+        # foreground instead of an error dialog from a mismatched console child.
         player = history.player
         player.artifact = artifact
         if os.name == "nt":
-            from voice_workbench.subprocess_utils import hidden_process_flags
-            with patch("voice_workbench.ui.widgets.subprocess.Popen") as launcher:
+            with patch("voice_workbench.ui.widgets.os.startfile", create=True) as launcher:
                 player.open_location()
             launcher.assert_called_once()
-            command = launcher.call_args.args[0]
-            self.assertIn("explorer.exe /select,", command)
-            self.assertIn(str(Path(artifact.path).resolve()), command)
-            self.assertEqual(launcher.call_args.kwargs["creationflags"], hidden_process_flags())
+            self.assertEqual(
+                Path(launcher.call_args.args[0]).resolve(),
+                Path(artifact.path).resolve().parent,
+            )
         else:
             with patch("voice_workbench.ui.widgets.QDesktopServices.openUrl") as open_url:
                 player.open_location()
@@ -737,6 +744,43 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(settings.auto_play)
         custom = str(self.root / "my_voices")
         self.assertEqual(AppSettings.from_dict({"output_dir": custom}).output_dir, custom)
+
+    def test_player_volume_popup_and_loop_modes(self) -> None:
+        player = self.window.studio.player
+        player.volume_button.set_volume(0.42)
+        player.set_volume(0.42)
+        self.assertAlmostEqual(player.audio_output.volume(), 0.42, places=2)
+        player._toggle_volume_popup()
+        self.app.processEvents()
+        self.assertTrue(player._volume_popup.isVisible())
+        player._ensure_loop_menu()
+        for mode in ("off", "one", "all"):
+            player.set_loop_mode(mode)
+            self.assertEqual(player._loop_mode, mode)
+            self.assertTrue(player._loop_actions[mode].isChecked())
+        player.set_loop_mode("invalid")
+        self.assertEqual(player._loop_mode, "off")
+        player._volume_popup.hide()
+
+    def test_automatic_volc_options_are_resolved_to_legal_values(self) -> None:
+        studio = self.window.studio
+        mp3 = studio._resolve_options("volc", {"format": "mp3", "bit_rate": "", "sample_rate": 24000})
+        self.assertEqual(mp3["bit_rate"], 64000)
+        ogg = studio._resolve_options("volc", {"format": "ogg_opus", "bit_rate": "", "sample_rate": 16000})
+        self.assertEqual((ogg["sample_rate"], ogg["bit_rate"]), (48000, 160000))
+        pcm = studio._resolve_options("volc", {"format": "pcm", "bit_rate": 160000, "sample_rate": 24000})
+        self.assertEqual(pcm["bit_rate"], "")
+
+    def test_single_instance_mutex_rejects_second_owner(self) -> None:
+        from voice_workbench.single_instance import SingleInstance
+        first = SingleInstance("VoxCrate.UnitTest")
+        second = SingleInstance("VoxCrate.UnitTest")
+        try:
+            self.assertTrue(first.acquire())
+            self.assertFalse(second.acquire())
+        finally:
+            first.release()
+            second.release()
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QProgressBar,
@@ -41,6 +41,8 @@ class StudioPage(QWidget):
         self.current_provider_id = ""
         self.current_model_id = ""
         self._option_widgets: dict[str, tuple[object, QWidget]] = {}
+        self._option_holders: dict[str, QWidget] = {}
+        self._error_highlighted: list[QWidget] = []
         self._loading = True
         self._busy = False
         self.last_artifact = None
@@ -67,6 +69,7 @@ class StudioPage(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         enable_touch_scroll(scroll)
+        self.scroll = scroll
         root.addWidget(scroll, 1)
 
         # ── Left: writing desk ─────────────────────────────────────────────
@@ -278,12 +281,14 @@ class StudioPage(QWidget):
             if widget is not None:
                 widget.deleteLater()
         self._option_widgets = {}
+        self._option_holders = {}
         self.current_model_id = model.id
         defaults = provider._defaults(model)
         saved = self.service.settings.options_for(provider.id, model.id)
         row = col = 0
         for spec in provider._specs_for(model):
             value = saved.get(spec.key, defaults.get(spec.key, spec.default))
+            spans_two = spec.key == "instructions" or "\n" in str(spec.default)
             holder = QWidget()
             holder_layout = QVBoxLayout(holder)
             holder_layout.setContentsMargins(0, 0, 0, 0)
@@ -338,12 +343,25 @@ class StudioPage(QWidget):
                     holder_layout.addWidget(spin)
                     widget = spin
                     spin.valueChanged.connect(lambda _v, key=spec.key: self._on_option_changed(key))
-                elif spec.key == "instructions" or "\n" in str(spec.default):
+                elif spans_two:
                     text_edit = QPlainTextEdit()
+                    text_edit.setObjectName("InstructionsEdit")
                     text_edit.setPlainText(str(value))
-                    text_edit.setPlaceholderText(spec.help or "可选：描述你希望的语气与场景")
-                    text_edit.setFixedHeight(56)
+                    text_edit.setPlaceholderText(
+                        "每行写一条朗读要求，也可以只写一句。\n"
+                        "例如：用温和、耐心的课堂语气朗读\n"
+                        "重点句放慢，在逗号处稍作停顿"
+                    )
+                    if spec.help:
+                        text_edit.setToolTip(spec.help)
+                    text_edit.setAccessibleName("风格指令（每行一条）")
+                    text_edit.setMinimumHeight(132)
                     holder_layout.addWidget(text_edit)
+                    holder_layout.addWidget(label(
+                        "每行一条，不用写引号。可描述语气、情绪、语速、停顿和重音；"
+                        "写得越具体，朗读越贴近你的课堂。",
+                        "Tiny", wrap=True,
+                    ))
                     widget = text_edit
                     text_edit.textChanged.connect(lambda key=spec.key: self._on_option_changed(key))
                 else:
@@ -353,6 +371,12 @@ class StudioPage(QWidget):
                     widget = line_edit
                     line_edit.textChanged.connect(lambda _text, key=spec.key: self._on_option_changed(key))
             self._option_widgets[spec.key] = (spec, widget)
+            self._option_holders[spec.key] = holder
+            if spans_two:
+                self.advanced_layout.addWidget(holder, row, col, 1, 2)
+                row += 1
+                col = 0
+                continue
             self.advanced_layout.addWidget(holder, row, col)
             col += 1
             if col >= 2:
@@ -404,6 +428,15 @@ class StudioPage(QWidget):
                 self._set_option_silently("bit_rate", 160000)
             elif fmt == "pcm":
                 self._set_option_silently("bit_rate", "")
+            else:
+                # Keep “自动” visible in the form; it is resolved to a legal
+                # concrete bitrate when the request is collected.  Only an
+                # actually unsupported saved value is reset to 自动.
+                if self._option_value("bit_rate") not in ("", 64000, 160000):
+                    self._set_option_silently("bit_rate", "")
+                allowed_rates = (8000, 16000, 22050, 24000, 32000, 44100, 48000)
+                if self._option_value("sample_rate") not in allowed_rates:
+                    self._set_option_silently("sample_rate", 24000)
             if "sample_rate" in self._option_widgets:
                 self._option_widgets["sample_rate"][1].setEnabled(fmt != "ogg_opus")
             if "bit_rate" in self._option_widgets:
@@ -423,18 +456,70 @@ class StudioPage(QWidget):
                     self._set_option_silently("sample_rate", allowed[0])
             if fmt == "wav" and self.current_model_id == "baidu-long":
                 self._set_option_silently("sample_rate", 16000)
+        elif provider_id == "xfyun" and "sample_rate" in self._option_widgets:
+            sample_widget = self._option_widgets["sample_rate"][1]
+            if fmt == "mp3":
+                self._set_option_silently("sample_rate", 16000)
+                sample_widget.setEnabled(False)
+            else:
+                sample_widget.setEnabled(True)
+                if self._option_value("sample_rate") not in (8000, 16000):
+                    self._set_option_silently("sample_rate", 16000)
+
+    def _raw_options(self) -> dict:
+        return {key: self._option_value(key) for key in self._option_widgets}
+
+    def _resolve_options(self, provider_id: str, options: dict) -> dict:
+        """Resolve automatic/incompatible dependent choices before validation.
+
+        The visible form keeps “自动” selected, while the request carries a
+        concrete value that the provider will accept.  This avoids forcing a
+        teacher to hunt for a legal bitrate or sampling-rate combination.
+        """
+        result = dict(options)
+        fmt = str(result.get("format", "")).lower()
+        if provider_id == "volc":
+            if fmt == "ogg_opus":
+                result.update(sample_rate=48000, bit_rate=160000)
+            elif fmt == "pcm":
+                result["bit_rate"] = ""
+            elif fmt == "mp3":
+                if result.get("bit_rate") not in (64000, 160000):
+                    result["bit_rate"] = 64000
+                if result.get("sample_rate") not in (8000, 16000, 22050, 24000, 32000, 44100, 48000):
+                    result["sample_rate"] = 24000
+        elif provider_id == "baidu":
+            model_id = str(self.model_combo.currentData() or self.current_model_id)
+            if model_id == "baidu-sync":
+                allowed = (8000, 16000, 24000) if fmt == "pcm" else (16000, 24000)
+            elif model_id == "baidu-long":
+                if fmt == "wav":
+                    allowed = (16000,)
+                elif fmt == "pcm":
+                    allowed = (8000, 16000)
+                else:
+                    allowed = (16000, 48000)
+            else:
+                allowed = (8000, 16000, 24000) if fmt == "pcm" else (16000, 24000)
+            if result.get("sample_rate") not in allowed:
+                result["sample_rate"] = allowed[0]
+        elif provider_id == "xfyun" and fmt != "pcm":
+            result["sample_rate"] = 16000 if fmt == "mp3" else result.get("sample_rate", 16000)
+            if fmt == "wav" and result["sample_rate"] not in (8000, 16000):
+                result["sample_rate"] = 16000
+        return result
 
     def _collect_options(self, provider_id: str | None = None) -> dict:
         pid = provider_id or self.current_provider_id
         if pid != self.current_provider_id:
             return self.service.settings.options_for(pid, self.service.settings.models.get(pid, ""))
-        return {key: self._option_value(key) for key in self._option_widgets}
+        return self._resolve_options(pid, self._raw_options())
 
     def _flush_options(self, provider_id: str) -> None:
         if provider_id and provider_id == self.current_provider_id and self._option_widgets:
             self.service.settings.remember_options(
                 provider_id, self.current_model_id or str(self.model_combo.currentData() or ""),
-                self._collect_options(provider_id),
+                self._raw_options(),
             )
 
     def _on_option_changed(self, key: str) -> None:
@@ -443,6 +528,7 @@ class StudioPage(QWidget):
         self._loading = True
         self._adjust_dependent_options()
         self._loading = False
+        self._clear_option_errors()
         self._flush_options(self.current_provider_id)
         self._save_settings()
 
@@ -466,7 +552,7 @@ class StudioPage(QWidget):
             old_model = self.current_model_id
             if old_model and old_model != model_id and self._option_widgets:
                 self.service.settings.remember_options(
-                    self.current_provider_id, old_model, self._collect_options(),
+                    self.current_provider_id, old_model, self._raw_options(),
                 )
             self.service.settings.models[self.current_provider_id] = model_id
             provider = self.service.registry.get(self.current_provider_id)
@@ -632,6 +718,62 @@ class StudioPage(QWidget):
         self.error_notice.action.setVisible(wants_settings)
         self.error_notice.show()
 
+    def _clear_option_errors(self) -> None:
+        for widget in self._error_highlighted:
+            try:
+                widget.setProperty("errorHighlight", False)
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
+                widget.update()
+            except RuntimeError:
+                pass
+        self._error_highlighted = []
+
+    def _focus_error_option(self, message: str) -> None:
+        """Open advanced details and make the rejected setting unmistakable."""
+        lowered = message.lower()
+        rules = (
+            ("bit_rate", ("码率", "bit_rate", "bitrate", "bit rate")),
+            ("sample_rate", ("采样率", "sample_rate", "sample rate", "samplerate")),
+            ("format", ("音频格式", "输出格式", "format")),
+            ("speed", ("语速", "speed")),
+            ("pitch", ("音调", "pitch")),
+            ("volume", ("音量", "volume")),
+            ("instructions", ("风格指令", "instructions", "instruction")),
+            ("rate", ("语速", "rate")),
+        )
+        keys = []
+        for key, words in rules:
+            if key in self._option_widgets and any(word in lowered for word in words):
+                keys.append(key)
+        # “rate” is the local SAPI speed key; do not confuse it with bit rate.
+        if "bit_rate" in keys and "rate" in keys:
+            keys.remove("rate")
+        if not keys:
+            return
+        self._clear_option_errors()
+        for key in keys:
+            widget = self._option_widgets[key][1]
+            widget.setProperty("errorHighlight", True)
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+            widget.update()
+            self._error_highlighted.append(widget)
+        target_key = keys[0]
+        if not self.details_toggle.isChecked():
+            self.details_toggle.setChecked(True)
+        target = self._option_widgets[target_key][1]
+        holder = self._option_holders.get(target_key)
+
+        def reveal() -> None:
+            if target is not None and target.isVisible():
+                target.setFocus(Qt.FocusReason.OtherFocusReason)
+                if holder is not None:
+                    self.scroll.ensureWidgetVisible(holder, 30, 100)
+
+        QTimer.singleShot(0, reveal)
+        QTimer.singleShot(180, reveal)
+
     def _start_synthesis(self, preview: bool = False) -> None:
         if self._busy:
             return
@@ -653,12 +795,13 @@ class StudioPage(QWidget):
             self.service.settings.last_text = text
             self._save_settings()
         self.error_notice.hide()
+        self._clear_option_errors()
         self.progress_bar.setValue(0)
         self.status_label.setText("正在准备请求…")
         self._set_busy(True)
         worker = SynthesisWorker(self.service, request, preview=preview, parent=self)
         worker.progress.connect(self._on_progress)
-        worker.succeeded.connect(lambda artifact, p=preview: self._on_success(artifact, p))
+        worker.succeeded.connect(self._on_worker_success)
         worker.failed.connect(self._on_failed)
         worker.cancelled.connect(self._on_cancelled)
         worker.finished.connect(worker.deleteLater)
@@ -668,6 +811,12 @@ class StudioPage(QWidget):
     def _on_progress(self, percent: int, message: str) -> None:
         self.progress_bar.setValue(max(0, min(100, int(percent))))
         self.status_label.setText(message)
+
+    def _on_worker_success(self, artifact) -> None:
+        """GUI-thread delivery for SynthesisWorker (never use a bare lambda)."""
+        sender = self.sender()
+        preview = bool(getattr(sender, "preview", False))
+        self._on_success(artifact, preview)
 
     def _on_success(self, artifact, preview: bool) -> None:
         self.worker = None
@@ -682,6 +831,12 @@ class StudioPage(QWidget):
                 artifact.duration_seconds = audio_duration(artifact.path)
             self.player.load_artifact(artifact, autoplay=bool(self.service.settings.auto_play))
             self.history_changed.emit()
+            if self.service.last_history_error:
+                self.error_notice.set_message(
+                    "音频已生成，但未能写入「我的音频」：" + self.service.last_history_error,
+                    "warn",
+                )
+                self.error_notice.show()
         else:
             self.player.load_artifact(artifact, autoplay=True, title="试听 · " + artifact.text[:30])
             self.status_label.setText("试听已生成，播放器正在播放。")
@@ -692,6 +847,7 @@ class StudioPage(QWidget):
         self._set_busy(False)
         self.progress_frame.hide()
         self._show_error(message, hint)
+        self._focus_error_option(message + "\n" + hint)
 
     def _on_cancelled(self) -> None:
         self.worker = None

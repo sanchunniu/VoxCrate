@@ -20,6 +20,7 @@ class AppSettings:
     preview_dir: str = field(default_factory=lambda: str(default_preview_dir()))
     auto_play: bool = True
     save_history: bool = True
+    volume: float = 0.85
     last_text: str = ""
     window_width: int = 1360
     window_height: int = 860
@@ -55,6 +56,11 @@ class AppSettings:
         for key in ("auto_play", "save_history", "sidebar_collapsed"):
             if key in data and not isinstance(data[key], bool):
                 data.pop(key)
+        if "volume" in data:
+            try:
+                data["volume"] = max(0.0, min(1.0, float(data["volume"])))
+            except (TypeError, ValueError):
+                data.pop("volume")
         for key in ("voices", "models"):
             if key in data and not isinstance(data[key], dict):
                 data.pop(key)

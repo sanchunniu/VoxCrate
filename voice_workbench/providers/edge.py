@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,59 @@ _DEFAULT_VOICES: list[tuple[str, str, str, str]] = [
     ("id-ID-GadisNeural", "Gadis", "id-ID", "女"),
     ("pt-BR-FranciscaNeural", "Francisca", "pt-BR", "女"),
 ]
+
+# Friendly Chinese display names are kept even after an online refresh.  The
+# service returns English FriendlyName values for every locale; swapping back
+# to these labels makes the Chinese voices easy to recognise.
+_FRIENDLY_BY_ID = {voice_id: name for voice_id, name, _locale, _gender in _DEFAULT_VOICES}
+# These voices appear in the live Edge catalogue but are not in the compact
+# offline defaults above.  Keep their Chinese names just like the other zh
+# voices so a refresh never turns the first rows into English-only labels.
+_FRIENDLY_BY_ID.update({
+    "zh-CN-YunxiaNeural": "云夏",
+    "zh-HK-HiuGaaiNeural": "曉佳",
+    "zh-TW-HsiaoYuNeural": "曉雨",
+})
+
+
+def _friendly_name(voice_id: str, raw: str) -> str:
+    """Return a short, recognizable label for both cached and live voices."""
+    known = _FRIENDLY_BY_ID.get(voice_id)
+    if known:
+        return known
+    text = " ".join(str(raw or voice_id).split())
+    # Live FriendlyName values look like
+    # "Microsoft Natasha Online (Natural) - English (Australia)".
+    match = re.match(
+        r"^Microsoft\s+(.+?)\s+Online(?:\s*\([^)]*\))?(?:\s+-\s+.*)?$",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        return match.group(1).strip()
+    text = re.sub(r"^Microsoft\s+", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+Online(?:\s*\([^)]*\))?", "", text, flags=re.IGNORECASE)
+    return text.strip() or voice_id
+
+
+def _voice_sort_key(voice: VoiceSpec) -> tuple:
+    """Chinese first, then English (including all regional accents), then the rest."""
+    locale = (voice.language or voice.id.split("-")[0] or "").lower().replace("_", "-")
+    if locale.startswith("zh"):
+        rank = 0
+        if locale.startswith("zh-cn") and "xiaobei" not in voice.id.lower() and "xiaoni" not in voice.id.lower():
+            sub = 0
+        else:
+            sub = 1
+    elif locale.startswith("en"):
+        rank, sub = 1, 0
+    else:
+        rank, sub = 2, 0
+    return (rank, sub, locale, voice.name.lower(), voice.id.lower())
+
+
+def _sort_voices(voices) -> tuple[VoiceSpec, ...]:
+    return tuple(sorted(voices, key=_voice_sort_key))
 
 
 class EdgeProvider(TTSProvider):
@@ -88,11 +142,14 @@ class EdgeProvider(TTSProvider):
                 voice_id = str(item.get("id", ""))
                 if not voice_id:
                     continue
-                voices.append(VoiceSpec(str(voice_id), str(item.get("name") or voice_id),
+                voices.append(VoiceSpec(str(voice_id), _friendly_name(voice_id, str(item.get("name") or voice_id)),
                                         str(item.get("language") or ""), str(item.get("gender") or ""),
                                         str(item.get("description") or ""),
                                         ("在线", "免费"), source="edge-tts 官方语音目录"))
-            self._cache = tuple(voices) if voices else default
+            if voices:
+                self._cache = _sort_voices(voices)
+            else:
+                self._cache = default
         except (OSError, ValueError, TypeError):
             self._cache = default
 
@@ -116,20 +173,15 @@ class EdgeProvider(TTSProvider):
             voice_id = str(item.get("ShortName", ""))
             if not voice_id or not voice_id.endswith("Neural"):
                 continue
-            name = str(item.get("FriendlyName") or voice_id)
+            name = _friendly_name(voice_id, str(item.get("FriendlyName") or voice_id))
             locale = str(item.get("Locale") or "")
-            if name.startswith("Microsoft ") and name.endswith(" Online"):
-                name = name[len("Microsoft "):-len(" Online")]
-            for suffix in (" - English (United States)",):
-                if name.endswith(suffix):
-                    name = name[:-len(suffix)]
             voices.append(VoiceSpec(voice_id, name or voice_id, locale,
                                     gender_map.get(str(item.get("Gender", "")), ""),
                                     f"Edge 官方在线神经语音 · {locale}",
                                     ("在线", "免费"), source="edge-tts 官方语音目录"))
         if not voices:
             raise ProviderError("EdgeTTS 返回了空的音色列表。", "请稍后重试。")
-        self._cache = tuple(voices)
+        self._cache = _sort_voices(voices)
         if self.cache_path:
             try:
                 self.cache_path.parent.mkdir(parents=True, exist_ok=True)

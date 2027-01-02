@@ -16,13 +16,13 @@ class HistoryStore:
         self._entries: list[HistoryEntry] | None = None
 
     def _read(self) -> list[HistoryEntry]:
-        if self._entries is not None:
-            return list(self._entries)
+        # Always reconcile with disk.  A previous (or concurrently launched)
+        # window may have written new entries while this window was open.
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             entries = [HistoryEntry.from_dict(item) for item in raw if isinstance(item, dict)]
         except (OSError, ValueError, TypeError):
-            entries = []
+            entries = list(self._entries or [])
         self._entries = entries
         return list(entries)
 
@@ -43,7 +43,13 @@ class HistoryStore:
         with self._lock:
             entries = self._read()
             entries.insert(0, entry)
-            self._write(entries[:limit])
+            entries = entries[:limit]
+            # Keep the in-memory list authoritative for this session even when
+            # the disk is temporarily read-only or another process holds it.
+            # Otherwise a successful synthesis would be reported but vanish
+            # from “我的音频” until the next restart.
+            self._entries = list(entries)
+            self._write(entries)
 
     def delete(self, entry_id: str) -> None:
         with self._lock:

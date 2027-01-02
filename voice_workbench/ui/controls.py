@@ -35,10 +35,12 @@ class _TouchScrollController(QObject):
     """One application-wide mouse/touch gesture recognizer for scroll areas."""
 
     MOVE_THRESHOLD = 8.0
-    # A flick is only a gentle continuation of the finger.  With this
-    # friction a full-speed flick coasts at most about 150 logical pixels.
-    FRICTION = 0.0075
-    MAX_INERTIA = 1.1
+    # A deliberate fast flick should cover a long page, as on a phone.  The
+    # previous values coasted only ~150px and felt "sticky" on touch screens.
+    # Low friction + a higher velocity ceiling gives roughly 500px of natural
+    # coasting while a slow drag still stops immediately.
+    FRICTION = 0.0048
+    MAX_INERTIA = 2.4
     INERTIA_WINDOW = 0.09
     SPRING = 0.0009
     SPRING_DAMPING = 0.038
@@ -48,8 +50,8 @@ class _TouchScrollController(QObject):
     FRAME_INTERVAL = 0.011
     # Text boxes have a short scroll range.  A light, quick damping there keeps
     # the view glued to the finger instead of shooting from top to bottom.
-    EDITOR_MAX_INERTIA = 0.28
-    EDITOR_FRICTION = 0.017
+    EDITOR_MAX_INERTIA = 0.65
+    EDITOR_FRICTION = 0.011
     WHEEL_TAU = 52.0
     WHEEL_FAST_TAU = 20.0
     WHEEL_PIXELS_PER_NOTCH = 64.0
@@ -440,7 +442,11 @@ class _TouchScrollController(QObject):
             # Newest drag position is rendered once for this display frame.
             self._place(owner)
             return
-        vbar, hbar = self._range(owner)
+        try:
+            vbar, hbar = self._range(owner)
+        except RuntimeError:
+            self._discard_animation()
+            return
         vmin, vmax = vbar.minimum(), vbar.maximum()
         hmin, hmax = hbar.minimum(), hbar.maximum()
         if self._wheel_active:
@@ -503,8 +509,14 @@ class _TouchScrollController(QObject):
         return raw, velocity
 
     def _finish_wheel(self) -> None:
-        self._timer.stop()
         owner = self._owner
+        if owner is not None:
+            try:
+                owner.verticalScrollBar()
+            except RuntimeError:
+                self._discard_animation()
+                return
+        self._timer.stop()
         if owner is not None:
             vbar, hbar = self._range(owner)
             self._raw_y = float(min(vbar.maximum(), max(vbar.minimum(), self._raw_y)))
@@ -519,9 +531,15 @@ class _TouchScrollController(QObject):
         self._origin = None
 
     def _finish_animation(self) -> None:
+        owner = self._owner
+        if owner is not None:
+            try:
+                owner.verticalScrollBar()
+            except RuntimeError:
+                self._discard_animation()
+                return
         self._timer.stop()
         self._wheel_active = False
-        owner = self._owner
         if owner is not None:
             vbar, hbar = self._range(owner)
             self._raw_y = float(min(vbar.maximum(), max(vbar.minimum(), self._raw_y)))
@@ -532,6 +550,15 @@ class _TouchScrollController(QObject):
                     self._origin.x() - hbar.value() if self._origin else owner.widget().x(),
                     self._origin.y() - vbar.value() if self._origin else owner.widget().y(),
                 )
+        self._animating = False
+        self._clear_press()
+        self._owner = None
+        self._origin = None
+
+    def _discard_animation(self) -> None:
+        """Forget a popup/scroll area that Qt destroyed while momentum ran."""
+        self._timer.stop()
+        self._wheel_active = False
         self._animating = False
         self._clear_press()
         self._owner = None

@@ -8,7 +8,7 @@ from pathlib import Path
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget,
+    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QSlider, QVBoxLayout, QWidget,
 )
 
 from ... import APP_AUTHOR, APP_NAME, APP_VERSION_DATE, BILIBILI_URL, PROJECT_URL, __version__
@@ -115,6 +115,17 @@ class SettingsPage(QWidget):
         self.save_history = QCheckBox("把成功合成的音频记入「我的音频」")
         pref.layout_.addWidget(self.auto_play)
         pref.layout_.addWidget(self.save_history)
+        pref.layout_.addWidget(label("默认播放音量（各页播放器也可单独调节）", "FieldLabel"))
+        volume_row = QHBoxLayout()
+        self.volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setMinimumHeight(TOUCH_TARGET)
+        self.volume_slider.valueChanged.connect(self._on_volume_changed)
+        volume_row.addWidget(self.volume_slider, 1)
+        self.volume_value = label("85%", "FieldLabel")
+        self.volume_value.setFixedWidth(52)
+        volume_row.addWidget(self.volume_value)
+        pref.layout_.addLayout(volume_row)
         save_pref_row = QHBoxLayout()
         save_pref = button("保存偏好", "PrimaryButton")
         save_pref.clicked.connect(self._save_preferences)
@@ -264,6 +275,13 @@ class SettingsPage(QWidget):
         self.preview_edit.setText(settings.preview_dir)
         self.auto_play.setChecked(settings.auto_play)
         self.save_history.setChecked(settings.save_history)
+        self.volume_slider.blockSignals(True)
+        self.volume_slider.setValue(round(settings.volume * 100))
+        self.volume_slider.blockSignals(False)
+        self.volume_value.setText(f"{round(settings.volume * 100)}%")
+
+    def _on_volume_changed(self, value: int) -> None:
+        self.volume_value.setText(f"{value}%")
 
     def _choose_output(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "选择默认保存文件夹", self.output_edit.text() or str(Path.home()))
@@ -296,6 +314,7 @@ class SettingsPage(QWidget):
         settings.preview_dir = str(preview_directory)
         settings.auto_play = self.auto_play.isChecked()
         settings.save_history = self.save_history.isChecked()
+        settings.volume = self.volume_slider.value() / 100.0
         try:
             self.service.save_settings()
         except OSError as exc:

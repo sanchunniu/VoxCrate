@@ -120,6 +120,7 @@ class HistoryPage(QWidget):
         self._active_entry_id: str | None = None
         self._build_ui()
         self.player.player.playbackStateChanged.connect(self._on_playback_state)
+        self.player.artifact_changed.connect(self._on_artifact_changed)
         self.refresh()
 
     def _build_ui(self) -> None:
@@ -233,6 +234,7 @@ class HistoryPage(QWidget):
         if remaining:
             self.more_button.setText(f"加载更多记录（还有 {remaining} 条）")
         self.clear_button.setEnabled(bool(self._all_entries))
+        self.player.set_playlist([row.artifact() for row in self._rows])
         self._sync_rows()
 
     def _toggle_favorites_only(self, _checked: bool) -> None:
@@ -266,6 +268,14 @@ class HistoryPage(QWidget):
         self._sync_rows()
 
     def _on_playback_state(self, _state) -> None:
+        self._sync_rows()
+
+    def _on_artifact_changed(self, artifact) -> None:
+        if artifact is None:
+            return
+        target = Path(artifact.path)
+        match = next((entry for entry in self._entries if Path(entry.path) == target), None)
+        self._active_entry_id = match.id if match is not None else None
         self._sync_rows()
 
     def _sync_rows(self) -> None:

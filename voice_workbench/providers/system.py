@@ -14,6 +14,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+if os.name == "nt":
+    import winreg
+
 from ..audio import atomic_copy, wav_info
 from ..base import TTSProvider
 from ..models import (AudioArtifact, CancelledError, ModelSpec, OptionSpec,
@@ -47,42 +50,55 @@ class SystemProvider(TTSProvider):
         now = time.monotonic()
         if self._voice_cache and now - self._voice_cache[0] < 60:
             return self._voice_cache[1]
-        script = (
-            "$ErrorActionPreference='Stop';"
-            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new();"
-            "Add-Type -AssemblyName System.Speech;"
-            "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
-            "try { $items=@($s.GetInstalledVoices() | Where-Object {$_.Enabled} | ForEach-Object {"
-            "$i=$_.VoiceInfo; [PSCustomObject]@{id=$i.Name;name=$i.Name;culture=$i.Culture.Name;"
-            "gender=$i.Gender.ToString();age=$i.Age.ToString()} });"
-            "ConvertTo-Json -InputObject $items -Compress -Depth 3 } finally {$s.Dispose()}"
-        )
         try:
-            proc = run_hidden(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, timeout=60, check=False,
-            )
-            text = proc.stdout.decode("utf-8", "replace").strip()
-            if proc.returncode != 0 or not text:
-                return ()
-            data = json.loads(text)
-            if isinstance(data, dict):
-                data = [data]
+            # Reading the installed desktop voice tokens is instantaneous.  The
+            # old PowerShell/System.Speech enumeration could block the main
+            # window for up to a minute while PowerShell and COM warmed up.
+            root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                  r"SOFTWARE\Microsoft\Speech\Voices\Tokens")
             voices = []
-            for item in data:
-                name = str(item.get("name") or item.get("id") or "")
+            index = 0
+            while True:
+                try:
+                    token = winreg.EnumKey(root, index)
+                except OSError:
+                    break
+                index += 1
+                try:
+                    attributes = winreg.OpenKey(root, token + r"\Attributes")
+                except OSError:
+                    continue
+                values: dict[str, str] = {}
+                value_index = 0
+                while True:
+                    try:
+                        key, value, _ = winreg.EnumValue(attributes, value_index)
+                    except OSError:
+                        break
+                    value_index += 1
+                    values[key] = str(value)
+                name = values.get("Name", "").strip()
                 if not name:
                     continue
+                raw_language = values.get("Language", "")
+                culture = raw_language
+                try:
+                    lcid = int(raw_language, 16)
+                    culture = locale.windows_locale.get(lcid, raw_language).replace("_", "-")
+                except (TypeError, ValueError):
+                    pass
                 gender_map = {"Female": "女", "Male": "男"}
                 voices.append(VoiceSpec(
-                    name, name, str(item.get("culture") or "system"), gender_map.get(item.get("gender", ""), ""),
-                    f"本机已安装的系统语音 · {item.get('age', '')}",
+                    name, name, culture, gender_map.get(values.get("Gender", ""), ""),
+                    f"本机已安装的系统语音 · {values.get('Age', '')}",
                     ("离线", "本机"), source="Windows 已安装语音",
                 ))
-            self._voice_cache = (time.monotonic(), tuple(voices))
-            return self._voice_cache[1]
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return ()
+            if voices:
+                self._voice_cache = (time.monotonic(), tuple(voices))
+                return self._voice_cache[1]
+        except OSError:
+            pass
+        return ()
 
     def refresh_voices(self) -> tuple[VoiceSpec, ...]:
         self._voice_cache = None

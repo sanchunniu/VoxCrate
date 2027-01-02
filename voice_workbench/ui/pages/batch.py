@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QVBoxLayout, QWidget,
+    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QProgressBar, QVBoxLayout, QWidget,
 )
 
 from ...models import SynthesisRequest
@@ -16,7 +16,7 @@ from ..controls import TouchComboBox as QComboBox, TouchScrollArea as QScrollAre
 from ..widgets import (
     Card, Notice, PageHeader, PlayerBar, ResponsiveColumns, TOUCH_TARGET,
     button, enable_touch_scroll, fill_model_combo, fill_provider_combo,
-    fill_voice_combo, label,
+    fill_voice_combo, label, open_folder,
 )
 from ..workers import BatchWorker
 
@@ -35,7 +35,7 @@ class BatchPage(QWidget):
         super().__init__(parent)
         self.service = service
         self.worker: BatchWorker | None = None
-        self.directory: Path | None = None
+        self.directory: Path | None = Path(service.settings.output_dir).expanduser()
         self.last_directory: Path | None = None
         self._busy = False
         self._build_ui()
@@ -99,7 +99,12 @@ class BatchPage(QWidget):
             right.layout_.addWidget(combo)
         right.layout_.addWidget(label("输出文件夹", "FieldLabel"))
         dir_row = QHBoxLayout()
-        self.dir_label = label("", "Tiny", wrap=True)
+        # A read-only single-line field cannot collapse to zero width when a
+        # long CJK folder name has to wrap inside a horizontal row.
+        self.dir_label = label(str(self.directory), "PathDisplay", wrap=True)
+        self.dir_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.dir_label.setMinimumHeight(TOUCH_TARGET)
+        self.dir_label.setToolTip(str(self.directory))
         dir_row.addWidget(self.dir_label, 1)
         choose = button("更改…", "GhostButton")
         choose.clicked.connect(self._choose_directory)
@@ -115,7 +120,7 @@ class BatchPage(QWidget):
         cancel_row.addWidget(self.cancel_button)
         self.open_button = button("打开输出文件夹", "GhostButton")
         self.open_button.clicked.connect(self._open_folder)
-        self.open_button.setEnabled(False)
+        self.open_button.setEnabled(True)
         cancel_row.addWidget(self.open_button)
         right.layout_.addLayout(cancel_row)
         self.error_notice = Notice("", "error")
@@ -242,11 +247,8 @@ class BatchPage(QWidget):
             self.open_button.setEnabled(True)
 
     def _open_folder(self) -> None:
-        from PyQt6.QtCore import QUrl
-        from PyQt6.QtGui import QDesktopServices
         target = self.directory or self.last_directory or Path(self.service.settings.output_dir)
-        target.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        open_folder(target, self)
 
     def _start(self) -> None:
         if self._busy:
@@ -272,6 +274,7 @@ class BatchPage(QWidget):
                 number += 1
             self.directory = candidate
         self.dir_label.setText(str(self.directory))
+        self.dir_label.setToolTip(str(self.directory))
         self.last_directory = self.directory
         self.start_button.setEnabled(False)
         self._busy = True
@@ -308,7 +311,9 @@ class BatchPage(QWidget):
             f"完成 {len(artifacts)} 条，失败 {len(failures)} 条"
             + ("，任务已停止。" if data.get("cancelled") else "。")
         )
-        self.directory = None  # the next run gets its own folder unless the user chooses one again
+        self.dir_label.setText(str(self.last_directory or self.directory or ""))
+        self.dir_label.setToolTip(self.dir_label.text())
+        self.open_button.setEnabled(True)
         if artifacts:
             self.history_changed.emit()
             self.player.load_artifact(artifacts[-1], autoplay=bool(self.service.settings.auto_play), title="批量结果 · 最后一条")

@@ -343,6 +343,9 @@ class MainWindow(QMainWindow):
         self.library.use_voice.connect(self._use_library_voice)
         self.library.voices_refreshed.connect(lambda _provider: self.studio.refresh_voices())
         self._apply_preview_dirs()
+        self._apply_audio_volume()
+        for key in ("studio", "batch", "dialogue", "history"):
+            self.pages[key].player.volume_changed.connect(self._on_player_volume)
 
     def _apply_preview_dirs(self) -> None:
         preview_dir = self.service.settings.preview_dir
@@ -353,6 +356,25 @@ class MainWindow(QMainWindow):
 
     def _on_preferences_changed(self) -> None:
         self._apply_preview_dirs()
+        self._apply_audio_volume()
+
+    def _apply_audio_volume(self) -> None:
+        value = float(self.service.settings.volume)
+        for key in ("studio", "batch", "dialogue", "history"):
+            self.pages[key].player.set_volume(value)
+        if hasattr(self.settings, "volume_slider"):
+            self.settings.volume_slider.blockSignals(True)
+            self.settings.volume_slider.setValue(round(value * 100))
+            self.settings.volume_slider.blockSignals(False)
+            self.settings.volume_value.setText(f"{round(value * 100)}%")
+
+    def _on_player_volume(self, value: float) -> None:
+        self.service.settings.volume = max(0.0, min(1.0, float(value)))
+        self._apply_audio_volume()
+        try:
+            self.service.save_settings()
+        except OSError:
+            pass
 
     def _install_shortcuts(self) -> None:
         for index, key in enumerate(("studio", "batch", "dialogue", "library", "history", "settings"), 1):
