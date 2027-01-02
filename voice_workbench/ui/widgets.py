@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from PyQt6.QtWidgets import (
 
 from ..audio import atomic_copy, playable_wav, transcode
 from ..models import AudioArtifact, ProviderError
+from ..subprocess_utils import hidden_process_flags
 from .controls import TouchScrollArea, TransportButton, get_touch_controller
 
 TOUCH_TARGET = 44
@@ -516,13 +518,29 @@ class PlayerBar(QFrame):
         if original is None or not original.exists():
             show_error(self, "文件不存在", "找不到当前音频，无法打开所在位置。")
             return
+        original = original.resolve()
         if os.name == "nt":
+            # Do not rely on ShellExecute alone: some installations silently
+            # ignore a folder launch or reuse an Explorer window left behind
+            # the foreground app.  Starting Explorer with /select opens a
+            # visible window and highlights the actual audio file.
+            try:
+                subprocess.Popen(
+                    f'explorer.exe /select,"{original}"',
+                    creationflags=hidden_process_flags(),
+                    close_fds=True,
+                )
+                return
+            except (OSError, ValueError):
+                pass
             try:
                 os.startfile(str(original.parent))
                 return
             except OSError:
                 pass
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(original.parent)))
+        elif QDesktopServices.openUrl(QUrl.fromLocalFile(str(original.parent))):
+            return
+        show_error(self, "无法打开所在位置", f"请手动打开文件夹：\n{original.parent}")
 
     def shutdown(self) -> None:
         self.player.stop()

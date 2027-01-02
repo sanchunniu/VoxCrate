@@ -465,6 +465,66 @@ class GuiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertGreater(bar.value(), dragged_to)
 
+    def test_popup_surface_alignment_and_touch_scroll(self) -> None:
+        from PyQt6.QtCore import QPoint, Qt
+        from PyQt6.QtTest import QTest
+        self.window.resize(900, 650)
+        self.window.navigate("studio")
+        self.app.processEvents()
+        provider = self.window.studio.provider_combo
+        provider.setCurrentIndex(provider.findData("volc"))
+        self.app.processEvents()
+        combo = self.window.studio.voice_combo
+        combo.showPopup()
+        self.app.processEvents()
+        popup = combo._popup
+        self.assertIsNotNone(popup)
+        self.assertTrue(popup.isVisible())
+        # The popup paints an opaque surface even on systems with compositing.
+        image = popup.grab().toImage()
+        centre = image.pixelColor(image.width() // 2, image.height() // 2)
+        surface = image.pixelColor(image.width() // 2, image.height() - 3)
+        self.assertEqual(centre.alpha(), 255)
+        self.assertEqual(surface.alpha(), 255)
+        self.assertEqual((surface.red(), surface.green(), surface.blue()), (255, 253, 248))
+        # Every choice is comfortably tall, and the menu is anchored to the
+        # field edge rather than to the currently selected row.
+        rows = combo.popup_list()
+        self.assertTrue(all(rows.sizeHintForRow(i) == 46 for i in range(rows.count())))
+        combo_top = combo.mapToGlobal(QPoint(0, 0)).y()
+        combo_bottom = combo_top + combo.height()
+        geometry = popup.geometry()
+        self.assertIn(geometry.top(), (combo_bottom, combo_top - geometry.height()))
+        # A finger starting on an option scrolls the list instead of picking it.
+        before = combo.currentIndex()
+        viewport = rows.viewport()
+        bar = rows.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        start = QPoint(40, min(80, viewport.height() - 20))
+        QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+        for step in range(1, 5):
+            time.sleep(0.014)
+            QTest.mouseMove(viewport, start - QPoint(0, step * 20))
+            self.app.processEvents()
+        dragged = bar.value()
+        QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton,
+                           pos=start - QPoint(0, 80))
+        self.app.processEvents()
+        self.assertGreater(dragged, 0)
+        self.assertLess(dragged, bar.maximum())  # A short drag must not teleport.
+        self.assertTrue(popup.isVisible())
+        self.assertEqual(combo.currentIndex(), before)
+        QTest.qWait(350)
+        self.app.processEvents()
+        self.assertGreater(bar.value(), dragged)  # Gentle controlled momentum.
+        self.assertLessEqual(bar.value() - dragged, 165)
+        # A normal single click remains a choice.
+        target = rows.visualItemRect(rows.item(1)).center()
+        QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=target)
+        self.app.processEvents()
+        self.assertEqual(combo.currentIndex(), 1)
+        self.assertIsNone(combo._popup)
+
     def test_directory_preferences_and_about_information(self) -> None:
         from PyQt6.QtWidgets import QAbstractButton, QLabel
         page = self.window.settings
@@ -511,9 +571,14 @@ class GuiTests(unittest.TestCase):
         player = history.player
         player.artifact = artifact
         if os.name == "nt":
-            with patch("voice_workbench.ui.widgets.os.startfile") as startfile:
+            from voice_workbench.subprocess_utils import hidden_process_flags
+            with patch("voice_workbench.ui.widgets.subprocess.Popen") as launcher:
                 player.open_location()
-            startfile.assert_called_once_with(str(Path(artifact.path).parent))
+            launcher.assert_called_once()
+            command = launcher.call_args.args[0]
+            self.assertIn("explorer.exe /select,", command)
+            self.assertIn(str(Path(artifact.path).resolve()), command)
+            self.assertEqual(launcher.call_args.kwargs["creationflags"], hidden_process_flags())
         else:
             with patch("voice_workbench.ui.widgets.QDesktopServices.openUrl") as open_url:
                 player.open_location()

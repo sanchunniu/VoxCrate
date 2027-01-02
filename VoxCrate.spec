@@ -1,7 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('VoxCrate.ico', '.')]
+datas = [
+    ('VoxCrate.ico', '.'),
+    ('voice_workbench/resources/sapi_tts.ps1', 'voice_workbench/resources'),
+]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('edge_tts')

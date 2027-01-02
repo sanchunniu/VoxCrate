@@ -177,6 +177,7 @@ QFrame#RoleRow { background: #F8F4EB; border: 1px solid #EBE3D6; border-radius: 
 QLabel#EmptyTitle { font-size: 16px; font-weight: 700; color: #40534D; }
 QLabel#EmptyDesc { font-size: 12px; color: #84928D; }
 QFrame#Divider { background: #ECE5DA; max-height: 1px; min-height: 1px; border: none; }
+QFrame#ComboPopup { background: #FFFDF8; border: 1px solid #D6CCB9; border-radius: 12px; }
 """
 
 

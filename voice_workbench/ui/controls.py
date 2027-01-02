@@ -15,9 +15,10 @@ import weakref
 from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QFontMetrics, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QAbstractScrollArea, QAbstractSlider, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QLineEdit,
-    QPlainTextEdit, QPushButton, QScrollArea, QScroller, QSpinBox, QStyledItemDelegate,
-    QTextEdit, QWidget,
+    QAbstractButton, QAbstractItemView, QAbstractScrollArea, QAbstractSlider,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QLineEdit,
+    QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea,
+    QSpinBox, QStyle, QStyledItemDelegate, QTextEdit, QVBoxLayout, QWidget,
 )
 
 
@@ -34,13 +35,17 @@ class _TouchScrollController(QObject):
     """One application-wide mouse/touch gesture recognizer for scroll areas."""
 
     MOVE_THRESHOLD = 8.0
-    FRICTION = 0.0042
+    # A flick is only a gentle continuation of the finger.  With this
+    # friction a full-speed flick coasts at most about 150 logical pixels.
+    FRICTION = 0.0075
+    MAX_INERTIA = 1.1
+    INERTIA_WINDOW = 0.09
     SPRING = 0.0009
     SPRING_DAMPING = 0.038
 
     def __init__(self, app: QApplication) -> None:
         super().__init__(app)
-        self._areas: weakref.WeakSet[QScrollArea] = weakref.WeakSet()
+        self._areas: weakref.WeakSet[QAbstractScrollArea] = weakref.WeakSet()
         self._press_target: QWidget | None = None
         self._owner: QAbstractScrollArea | None = None
         self._bounce = False
@@ -51,6 +56,8 @@ class _TouchScrollController(QObject):
         self._last = QPointF()
         self._raw_x = 0.0
         self._raw_y = 0.0
+        self._start_raw_x = 0.0
+        self._start_raw_y = 0.0
         self._vel_x = 0.0
         self._vel_y = 0.0
         self._samples: list[tuple[float, float, float]] = []
@@ -66,11 +73,8 @@ class _TouchScrollController(QObject):
         self._timer.timeout.connect(self._tick)
         app.installEventFilter(self)
 
-    def register(self, area: QScrollArea) -> None:
+    def register(self, area: QAbstractScrollArea) -> None:
         self._areas.add(area)
-        # Keep Qt's native touch-to-mouse synthesis enabled for the viewport.
-        # On a touchscreen, a finger is then handled by the same recognizer as
-        # a mouse drag: taps still press the real button, drags scroll.
         for bar in (area.verticalScrollBar(), area.horizontalScrollBar()):
             bar.sliderPressed.connect(lambda owner=weakref.ref(area): self.abort(owner()))
 
@@ -83,7 +87,7 @@ class _TouchScrollController(QObject):
                 if isinstance(current, QPlainTextEdit | QTextEdit):
                     if self._has_range(current):
                         return current
-                elif isinstance(current, QScrollArea) and current in self._areas:
+                elif current in self._areas:
                     if self._has_range(current):
                         return current
                     return None
@@ -177,29 +181,38 @@ class _TouchScrollController(QObject):
         return limit * distance / (distance + limit)
 
     def _cancel_underlying_press(self) -> None:
+        """Cancel a pressed button without synthesizing a fake mouse release.
+
+        A fake release is visible to text editors: their cursor jumps to the
+        fake position and a whole paragraph gets selected.  Clear the pressed
+        state or swallow the real release instead, so taps stay taps and
+        dragging becomes scrolling.
+        """
         target = self._press_target
         self._press_target = None
         if target is None:
             return
-        self._cancelling = True
-        try:
-            outside = QPointF(-10000.0, -10000.0)
-            event = QEvent(QEvent.Type.MouseButtonRelease)
-            from PyQt6.QtGui import QMouseEvent
-
-            release = QMouseEvent(
-                event.type(), outside, outside,
-                Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
-            )
-            QApplication.sendEvent(target, release)
-        except RuntimeError:
-            pass
-        finally:
-            self._cancelling = False
+        current: QWidget | None = target
+        while current is not None:
+            cancel = getattr(current, "_cancel_touch_press", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except RuntimeError:
+                    pass
+                return
+            if isinstance(current, QAbstractButton):
+                try:
+                    current.setDown(False)
+                    current.update()
+                except RuntimeError:
+                    pass
+                return
+            if current is self._owner or current is self._owner.viewport():
+                return
+            current = current.parentWidget()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if self._cancelling:
-            return False
         etype = event.type()
         if etype == QEvent.Type.MouseButtonPress:
             if event.button() != Qt.MouseButton.LeftButton or self._pressing or self._dragging:
@@ -222,6 +235,8 @@ class _TouchScrollController(QObject):
             vbar, hbar = self._range(owner)
             self._raw_y = float(vbar.value())
             self._raw_x = float(hbar.value())
+            self._start_raw_y = self._raw_y
+            self._start_raw_x = self._raw_x
             self._vel_y = self._vel_x = 0.0
             if self._bounce:
                 self._origin = owner.widget().pos() + QPoint(round(self._raw_x), round(self._raw_y))
@@ -243,8 +258,15 @@ class _TouchScrollController(QObject):
                 self._cancel_underlying_press()
                 self._set_cursor()
                 self._last = global_pos
+                # Apply the distance accumulated while we were still deciding
+                # whether this was a tap.  It was swallowed above; dropping it
+                # makes the first movement stick and then jump.
+                if self._owner is not None:
+                    self._raw_y = self._start_raw_y - dy
+                    self._raw_x = self._start_raw_x - dx
+                    self._place(self._owner)
                 now = time.perf_counter()
-                self._samples = [(now, self._raw_x, self._raw_y)]
+                self._samples.append((now, self._raw_x, self._raw_y))
             dx = global_pos.x() - self._last.x()
             dy = global_pos.y() - self._last.y()
             owner = self._owner
@@ -286,14 +308,16 @@ class _TouchScrollController(QObject):
             self._owner = None
             return
         now, last_x, last_y = self._samples[-1]
-        first = next((s for s in self._samples if now - s[0] <= 0.08), self._samples[0])
-        dt = max(0.001, now - first[0])
+        first = next((s for s in self._samples if now - s[0] <= self.INERTIA_WINDOW), self._samples[0])
+        dt = max(0.012, now - first[0])
         age = time.perf_counter() - now
-        if age > 0.09:
+        if age > 0.075:
+            # The finger rested before lifting: this is not a flick.
             self._vel_x = self._vel_y = 0.0
         else:
-            self._vel_x = max(-6.0, min(6.0, (last_x - first[1]) / dt))
-            self._vel_y = max(-6.0, min(6.0, (last_y - first[2]) / dt))
+            limit = self.MAX_INERTIA
+            self._vel_x = max(-limit, min(limit, (last_x - first[1]) / dt))
+            self._vel_y = max(-limit, min(limit, (last_y - first[2]) / dt))
         vbar, hbar = self._range(owner)
         if vbar.maximum() <= vbar.minimum():
             self._raw_y = float(vbar.value())
@@ -302,7 +326,7 @@ class _TouchScrollController(QObject):
             self._raw_x = float(hbar.value())
             self._vel_x = 0.0
         self._owner = owner
-        if abs(self._vel_x) < 0.025 and abs(self._vel_y) < 0.025:
+        if abs(self._vel_x) < 0.02 and abs(self._vel_y) < 0.02:
             self._place(owner)
             self._finish_animation()
             return
@@ -499,6 +523,13 @@ class _TouchSpinMixin:
         elif zone > 0:
             self.stepUp()
 
+    def _cancel_touch_press(self) -> None:
+        # A drag that started on the painted minus/plus zone is a page scroll,
+        # not a value change.
+        if self._pressed_zone:
+            self._pressed_zone = 0
+            self.update()
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         edit = self.lineEdit()
         if watched is edit and event.type() in (
@@ -585,47 +616,216 @@ class TouchDoubleSpinBox(_TouchSpinMixin, QDoubleSpinBox):
         self._init_touch_spin()
 
 
-class _TallItemDelegate(QStyledItemDelegate):
+class _ComboItemDelegate(QStyledItemDelegate):
+    """Paint one clean 46 px row, independent of the global QSS padding."""
+
+    ROW_HEIGHT = 46
+
     def sizeHint(self, option, index) -> QSize:
         hint = super().sizeHint(option, index)
-        return QSize(hint.width(), max(46, hint.height() + 20))
+        return QSize(hint.width(), self.ROW_HEIGHT)
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(option.rect).adjusted(2, 2, -2, -2)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        if selected or hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#DDEDE7" if selected else QColor("#F2EDE2")))
+            painter.drawRoundedRect(rect, 8, 8)
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        font = option.font
+        font.setPixelSize(15)
+        font.setBold(selected)
+        painter.setFont(font)
+        painter.setPen(QColor("#174F47" if selected else "#263B35"))
+        fm = QFontMetrics(font)
+        elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(0, int(rect.width()) - 24))
+        painter.drawText(
+            rect.adjusted(12, 0, -12, 0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            elided,
+        )
+        painter.restore()
+
+
+class _ComboPopupList(QListWidget):
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.window().close()
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            item = self.currentItem()
+            if item is not None:
+                self.itemActivated.emit(item)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class _ComboPopup(QFrame):
+    """A compact, top-aligned popup owned by one TouchComboBox."""
+
+    def __init__(self, combo: "TouchComboBox") -> None:
+        super().__init__(
+            combo,
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint,
+        )
+        self.combo = combo
+        self.setObjectName("ComboPopup")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(5, 5, 5, 5)
+        layout.setSpacing(0)
+        self.list = _ComboPopupList(self)
+        self.list.setObjectName("ComboPopupList")
+        self.list.setFrameShape(QFrame.Shape.NoFrame)
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.list.setMouseTracking(True)
+        self.list.viewport().setMouseTracking(True)
+        self.list.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.list.setStyleSheet(
+            "QListWidget { background: transparent; border: 0; outline: 0; padding: 0; }"
+            "QListWidget::item { background: transparent; border: 0; "
+            "min-height: 46px; max-height: 46px; height: 46px; padding: 0; margin: 0; }"
+        )
+        delegate = _ComboItemDelegate(self.list)
+        self.list.setItemDelegate(delegate)
+        layout.addWidget(self.list)
+        self.list.itemClicked.connect(self._activate)
+        self.list.itemActivated.connect(self._activate)
+        # Register the popup list with the same drag/inertia recognizer as
+        # pages, so long voice lists can also be swiped with a finger.
+        get_touch_controller().register(self.list)
+
+    def paintEvent(self, event) -> None:
+        # A translucent Qt.Popup must paint its own rounded surface; letting
+        # the default frame paint yields a transparent menu on Windows.
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor("#D6CCB9"), 1.0))
+        painter.setBrush(QColor("#FFFDF8"))
+        painter.drawRoundedRect(rect, 12, 12)
+        painter.end()
+
+    def _activate(self, item: QListWidgetItem) -> None:
+        try:
+            index = self.list.row(item)
+        except RuntimeError:
+            return
+        self.combo._commit_popup(index)
 
 
 class TouchComboBox(QComboBox):
-    """A large, custom-painted combo that opens on a clean tap only."""
+    """A large combo whose menu is compact, fixed-height and top-aligned."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumHeight(46)
-        self.setMaxVisibleItems(10)
         self._press_active = False
         self._press_pos = QPointF()
-        self.setItemDelegate(_TallItemDelegate(self))
-        view = self.view()
-        if view is not None:
-            view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.model().rowsInserted.connect(self._update_popup)
+        self._popup: _ComboPopup | None = None
+        self.model().rowsInserted.connect(self._close_stale_popup)
+        self.model().rowsRemoved.connect(self._close_stale_popup)
+        self.model().modelReset.connect(self._close_stale_popup)
 
-    def _update_popup(self, *args) -> None:
-        view = self.view()
-        if view is not None:
-            view.setMinimumWidth(max(260, self.width()))
+    def _close_stale_popup(self, *args) -> None:
+        if self._popup is not None:
+            self.hidePopup()
+
+    def _cancel_touch_press(self) -> None:
+        self._press_active = False
+        self.update()
+
+    def popup_list(self) -> QListWidget | None:
+        """The visible menu list while open (handy for accessibility/tests)."""
+        return self._popup.list if self._popup is not None else None
 
     def showPopup(self) -> None:
-        super().showPopup()
-        QTimer.singleShot(0, self._configure_popup)
-
-    def _configure_popup(self) -> None:
-        view = self.view()
-        if view is None:
+        if not self.isEnabled() or self.count() == 0:
             return
-        try:
-            view.setMinimumWidth(max(260, self.width()))
-            view.viewport().setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
-            QScroller.grabGesture(view.viewport(), QScroller.ScrollerGestureType.LeftMouseButtonGesture)
-        except RuntimeError:
-            pass
+        # A menu can have been closed by Qt (outside click, Alt+Tab) while our
+        # reference remains.  Start from a clean slate every time.
+        self.hidePopup()
+        popup = _ComboPopup(self)
+        list_widget = popup.list
+        row_height = _ComboItemDelegate.ROW_HEIGHT
+        for index in range(self.count()):
+            item = QListWidgetItem(self.itemText(index))
+            item.setSizeHint(QSize(1, row_height))
+            if not self.itemIcon(index).isNull():
+                item.setIcon(self.itemIcon(index))
+            list_widget.addItem(item)
+
+        screen = self.screen() or QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen is not None else self.rect()
+        width = min(max(self.width(), 240), max(240, available.width() - 8))
+        anchor = self.mapToGlobal(QPoint(0, self.height()))
+        top = self.mapToGlobal(QPoint(0, 0))
+        natural = min(self.count(), 8) * row_height + 10
+        below = available.bottom() - anchor.y() - 4
+        above = top.y() - available.top() - 4
+
+        # Prefer the area immediately below the field, even when that means
+        # showing a few fewer rows.  Its top edge is always exactly the
+        # field's bottom edge, never shifted to the current row as the Windows
+        # native popup does.  Only a field very close to the bottom edge opens
+        # upwards, and then its bottom edge is exactly the field's top edge.
+        minimum_below = min(natural, 4 * row_height + 10)
+        opens_above = below < minimum_below and above > below
+        if opens_above:
+            height = max(row_height + 10, min(natural, above))
+        elif below >= minimum_below:
+            height = min(natural, below)
+        else:
+            height = max(row_height + 10, min(natural, below))
+        height = max(row_height + 10, min(height, natural))
+        x = max(available.left() + 4, min(anchor.x(), available.right() - width - 3))
+        # Round the popup to a whole number of rows; extra space below a short
+        # menu is better than half of a cut-off row.
+        list_height = min(self.count(), 8, max(1, (height - 10) // row_height)) * row_height
+        popup_height = list_height + 10
+        popup.setFixedSize(width, popup_height)
+        y = top.y() - popup_height if opens_above else anchor.y()
+        y = max(available.top() + 4, min(y, available.bottom() - popup_height - 4))
+        popup.move(x, y)
+        self._popup = popup
+
+        current = self.currentIndex()
+        if 0 <= current < self.count():
+            list_widget.setCurrentRow(current)
+        popup.show()
+        popup.raise_()
+        list_widget.setFocus(Qt.FocusReason.PopupFocusReason)
+        if 0 <= current < self.count():
+            list_widget.scrollToItem(
+                list_widget.item(current),
+                QAbstractItemView.ScrollHint.EnsureVisible,
+            )
+
+    def _commit_popup(self, index: int) -> None:
+        self.hidePopup()
+        if 0 <= index < self.count():
+            self.setCurrentIndex(index)
+            self.activated.emit(index)
+
+    def hidePopup(self) -> None:
+        popup = self._popup
+        self._popup = None
+        if popup is not None:
+            try:
+                popup.close()
+                popup.deleteLater()
+            except RuntimeError:
+                pass
 
     def wheelEvent(self, event) -> None:
         # Scrolling a page with a wheel must never silently change a voice.

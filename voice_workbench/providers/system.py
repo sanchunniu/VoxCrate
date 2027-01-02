@@ -18,6 +18,7 @@ from ..audio import atomic_copy, wav_info
 from ..base import TTSProvider
 from ..models import (AudioArtifact, CancelledError, ModelSpec, OptionSpec,
                       ProviderError, SynthesisRequest, VoiceSpec)
+from ..resources import resource_path
 from ..subprocess_utils import hidden_process_flags, run_hidden
 
 
@@ -92,7 +93,10 @@ class SystemProvider(TTSProvider):
         if os.name != "nt" or not shutil.which("powershell.exe"):
             raise ProviderError("系统 TTS 目前仅支持 Windows。", "请改用 EdgeTTS 或云端语音。")
         options: dict[str, Any] = {**self._defaults(), **request.options}
-        script = Path(__file__).resolve().parent.parent / "resources" / "sapi_tts.ps1"
+        # Inside a PyInstaller bundle this script lives under _internal; the
+        # source tree places it under the project root.  The resource helper
+        # handles both layouts (and keeps non-frozen/portable builds working).
+        script = resource_path("voice_workbench/resources/sapi_tts.ps1")
         if not script.exists():
             raise ProviderError("缺少 Windows 系统 TTS 脚本。", str(script))
         with tempfile.TemporaryDirectory(prefix="voice_workbench_sapi_") as tmp:
