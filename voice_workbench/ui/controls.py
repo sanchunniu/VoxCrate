@@ -42,6 +42,17 @@ class _TouchScrollController(QObject):
     INERTIA_WINDOW = 0.09
     SPRING = 0.0009
     SPRING_DAMPING = 0.038
+    # Coalesce pointer-move bursts into display frames.  A high-polling-rate
+    # touchscreen or mouse otherwise forces Qt to relayout and repaint the
+    # whole scroll area hundreds of times per second, which looks like lag.
+    FRAME_INTERVAL = 0.011
+    # Text boxes have a short scroll range.  A light, quick damping there keeps
+    # the view glued to the finger instead of shooting from top to bottom.
+    EDITOR_MAX_INERTIA = 0.28
+    EDITOR_FRICTION = 0.017
+    WHEEL_TAU = 52.0
+    WHEEL_FAST_TAU = 20.0
+    WHEEL_PIXELS_PER_NOTCH = 64.0
 
     def __init__(self, app: QApplication) -> None:
         super().__init__(app)
@@ -65,8 +76,14 @@ class _TouchScrollController(QObject):
         self._rest_x = 0.0
         self._rest_y = 0.0
         self._last_tick = 0.0
+        self._last_paint = 0.0
         self._cursor_overridden = False
         self._cancelling = False
+        self._wheel_active = False
+        self._wheel_target_x = 0.0
+        self._wheel_target_y = 0.0
+        self._wheel_tau = self.WHEEL_TAU
+        self._friction = self.FRICTION
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(16)
@@ -126,6 +143,7 @@ class _TouchScrollController(QObject):
             self._raw_x = float(min(hbar.maximum(), max(hbar.minimum(), self._raw_x)))
             # _finish_animation also restores the rubber-band content offset.
             self._finish_animation()
+        self._wheel_active = False
         self._animating = False
         self._clear_press()
         self._owner = None
@@ -264,7 +282,11 @@ class _TouchScrollController(QObject):
                 if self._owner is not None:
                     self._raw_y = self._start_raw_y - dy
                     self._raw_x = self._start_raw_x - dx
-                    self._place(self._owner)
+                    vbar, hbar = self._range(self._owner)
+                    if not self._bounce:
+                        self._raw_y = min(float(vbar.maximum()), max(float(vbar.minimum()), self._raw_y))
+                        self._raw_x = min(float(hbar.maximum()), max(float(hbar.minimum()), self._raw_x))
+                    self._last_paint = 0.0
                 now = time.perf_counter()
                 self._samples.append((now, self._raw_x, self._raw_y))
             dx = global_pos.x() - self._last.x()
@@ -279,9 +301,23 @@ class _TouchScrollController(QObject):
                 self._raw_x -= dx
             self._last = global_pos
             now = time.perf_counter()
+            if not self._bounce:
+                # Do not accumulate invisible distance beyond an end stop.
+                # Keeping raw inside the range makes reversing the finger
+                # respond immediately and avoids a last-moment "teleport".
+                self._raw_y = min(float(vbar.maximum()), max(float(vbar.minimum()), self._raw_y))
+                self._raw_x = min(float(hbar.maximum()), max(float(hbar.minimum()), self._raw_x))
             self._samples.append((now, self._raw_x, self._raw_y))
             self._samples = [s for s in self._samples if now - s[0] <= 0.12]
-            self._place(owner)
+            # Follow the pointer at display rate, not at the device's report
+            # rate.  The timer paints the newest raw position on the next
+            # frame; release always paints the final position synchronously.
+            if now - self._last_paint >= self.FRAME_INTERVAL:
+                self._place(owner)
+                self._last_paint = now
+            if not self._timer.isActive():
+                self._last_tick = now
+                self._timer.start()
             return True
         if etype == QEvent.Type.MouseButtonRelease:
             if event.button() != Qt.MouseButton.LeftButton:
@@ -291,16 +327,72 @@ class _TouchScrollController(QObject):
                 self._dragging = False
                 self._press_target = None
                 self._pressing = False
+                if owner is not None:
+                    self._place(owner)
                 self._start_inertia(owner)
                 return True
             if self._pressing:
                 self._clear_press()
                 self._owner = None
             return False
+        if etype == QEvent.Type.Wheel:
+            return self._handle_wheel(watched, event)
         if etype in (QEvent.Type.WindowDeactivate, QEvent.Type.ApplicationDeactivate):
             if self._pressing or self._dragging:
                 self.abort(self._owner)
         return False
+
+    def _handle_wheel(self, watched: QObject, event) -> bool:
+        """Smoothly animate wheel/trackpad input instead of jumping by lines."""
+        if self._pressing or self._dragging:
+            return False
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            return False
+        owner = self._lookup(watched if isinstance(watched, QWidget) else None)
+        if owner is None or not self._has_range(owner):
+            return False
+        angle = event.angleDelta()
+        pixels = event.pixelDelta()
+        vbar, hbar = self._range(owner)
+        dy = 0.0
+        dx = 0.0
+        if not pixels.isNull():
+            dy = -float(pixels.y())
+            dx = -float(pixels.x())
+            tau = self.WHEEL_FAST_TAU
+        else:
+            dy = -angle.y() / 120.0 * self.WHEEL_PIXELS_PER_NOTCH
+            dx = -angle.x() / 120.0 * self.WHEEL_PIXELS_PER_NOTCH
+            tau = self.WHEEL_TAU
+        if not dx and not dy:
+            return False
+        continuing = self._wheel_active and self._owner is owner
+        if not continuing:
+            # A new flick of the wheel supersedes leftover momentum.
+            self.abort(None)
+            self._owner = owner
+            self._bounce = False
+            self._animating = False
+            self._wheel_active = True
+            self._raw_y = float(vbar.value())
+            self._raw_x = float(hbar.value())
+            self._wheel_target_y = self._raw_y
+            self._wheel_target_x = self._raw_x
+        self._wheel_tau = tau
+        if vbar.maximum() > vbar.minimum() and dy:
+            self._wheel_target_y = min(
+                float(vbar.maximum()),
+                max(float(vbar.minimum()), self._wheel_target_y + dy),
+            )
+        if hbar.maximum() > hbar.minimum() and dx:
+            self._wheel_target_x = min(
+                float(hbar.maximum()),
+                max(float(hbar.minimum()), self._wheel_target_x + dx),
+            )
+        self._last_tick = time.perf_counter()
+        if not self._timer.isActive():
+            self._timer.start()
+        return True
 
     def _start_inertia(self, owner: QAbstractScrollArea | None) -> None:
         if owner is None or len(self._samples) < 2:
@@ -315,7 +407,9 @@ class _TouchScrollController(QObject):
             # The finger rested before lifting: this is not a flick.
             self._vel_x = self._vel_y = 0.0
         else:
-            limit = self.MAX_INERTIA
+            editor = isinstance(owner, (QPlainTextEdit, QTextEdit))
+            limit = self.EDITOR_MAX_INERTIA if editor else self.MAX_INERTIA
+            self._friction = self.EDITOR_FRICTION if editor else self.FRICTION
             self._vel_x = max(-limit, min(limit, (last_x - first[1]) / dt))
             self._vel_y = max(-limit, min(limit, (last_y - first[2]) / dt))
         vbar, hbar = self._range(owner)
@@ -342,9 +436,31 @@ class _TouchScrollController(QObject):
         now = time.perf_counter()
         dt = min(32.0, max(1.0, (now - self._last_tick) * 1000.0))
         self._last_tick = now
+        if self._pressing:
+            # Newest drag position is rendered once for this display frame.
+            self._place(owner)
+            return
         vbar, hbar = self._range(owner)
         vmin, vmax = vbar.minimum(), vbar.maximum()
         hmin, hmax = hbar.minimum(), hbar.maximum()
+        if self._wheel_active:
+            alpha = 1.0 - math.exp(-dt / self._wheel_tau)
+            if vmax > vmin:
+                self._raw_y += (self._wheel_target_y - self._raw_y) * alpha
+            if hmax > hmin:
+                self._raw_x += (self._wheel_target_x - self._raw_x) * alpha
+            done = (
+                (vmax <= vmin or abs(self._wheel_target_y - self._raw_y) < 0.35)
+                and (hmax <= hmin or abs(self._wheel_target_x - self._raw_x) < 0.35)
+            )
+            if done:
+                self._raw_y = self._wheel_target_y
+                self._raw_x = self._wheel_target_x
+                self._place(owner)
+                self._finish_wheel()
+            else:
+                self._place(owner)
+            return
         vertical = vmax > vmin
         horizontal = hmax > hmin
         if vertical:
@@ -383,11 +499,28 @@ class _TouchScrollController(QObject):
                 return float(hi), 0.0
             velocity += (-self.SPRING * (raw - hi) - self.SPRING_DAMPING * velocity) * dt
         else:
-            velocity *= math.exp(-self.FRICTION * dt)
+            velocity *= math.exp(-self._friction * dt)
         return raw, velocity
+
+    def _finish_wheel(self) -> None:
+        self._timer.stop()
+        owner = self._owner
+        if owner is not None:
+            vbar, hbar = self._range(owner)
+            self._raw_y = float(min(vbar.maximum(), max(vbar.minimum(), self._raw_y)))
+            self._raw_x = float(min(hbar.maximum(), max(hbar.minimum(), self._raw_x)))
+            self._bounce = False
+            self._place(owner)
+        self._wheel_active = False
+        self._animating = False
+        self._timer.stop()
+        self._clear_press()
+        self._owner = None
+        self._origin = None
 
     def _finish_animation(self) -> None:
         self._timer.stop()
+        self._wheel_active = False
         owner = self._owner
         if owner is not None:
             vbar, hbar = self._range(owner)
@@ -984,10 +1117,16 @@ class NavButton(QPushButton):
         self.setAccessibleName(text)
         self.setToolTip(text)
         self.setProperty("collapsed", False)
+        self._collapse_progress = 0.0
 
     def set_collapsed(self, collapsed: bool) -> None:
         self.setProperty("collapsed", bool(collapsed))
+        self._collapse_progress = 1.0 if collapsed else 0.0
         self.setToolTip(self.text())
+        self.update()
+
+    def set_collapse_progress(self, progress: float) -> None:
+        self._collapse_progress = max(0.0, min(1.0, float(progress)))
         self.update()
 
     def sizeHint(self) -> QSize:
@@ -1015,20 +1154,23 @@ class NavButton(QPushButton):
         else:
             fg = QColor("#C9D8D2")
         icon_color = QColor("#F0D8B6") if checked else fg
-        if bool(self.property("collapsed")):
-            _draw_nav_icon(painter, self.icon_kind, (self.width() - 24) / 2, (self.height() - 24) / 2, icon_color)
+        progress = self._collapse_progress
+        icon_x = 17.0 * (1.0 - progress) + ((self.width() - 24) / 2.0) * progress
+        _draw_nav_icon(painter, self.icon_kind, icon_x, (self.height() - 24) / 2, icon_color)
+        if progress >= 0.999:
             painter.end()
             return
-        _draw_nav_icon(painter, self.icon_kind, 17, (self.height() - 24) / 2, icon_color)
+        painter.setOpacity(max(0.0, 1.0 - progress * 1.25))
         font = self.font()
         font.setPixelSize(15)
         font.setBold(checked)
         painter.setFont(font)
         painter.setPen(fg)
-        text_rect = QRectF(52, 0, self.width() - 59, self.height())
+        text_left = icon_x + 35.0
+        text_rect = QRectF(text_left, 0, max(0.0, self.width() - text_left - 7.0), self.height())
         fm = QFontMetrics(font)
-        elided = fm.elidedText(self.text(), Qt.TextElideMode.ElideRight, int(text_rect.width()))
-        painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), elided)
+        if text_rect.width() >= fm.horizontalAdvance(self.text()) + 2:
+            painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), self.text())
         painter.end()
 
     def enterEvent(self, event) -> None:
@@ -1051,11 +1193,20 @@ class SidebarToggleButton(QPushButton):
         self.setProperty("collapsed", False)
         self.setAccessibleName("收起导航")
         self.setToolTip("收起导航")
+        self._collapse_progress = 0.0
 
     def set_collapsed(self, collapsed: bool) -> None:
         self.setProperty("collapsed", bool(collapsed))
+        self._collapse_progress = 1.0 if collapsed else 0.0
         self.setAccessibleName("展开导航" if collapsed else "收起导航")
         self.setToolTip("展开导航" if collapsed else "收起导航")
+        self.update()
+
+    def set_collapse_progress(self, progress: float) -> None:
+        progress = max(0.0, min(1.0, float(progress)))
+        self._collapse_progress = progress
+        self.setAccessibleName("展开导航" if progress >= 0.5 else "收起导航")
+        self.setToolTip("展开导航" if progress >= 0.5 else "收起导航")
         self.update()
 
     def sizeHint(self) -> QSize:
@@ -1064,13 +1215,14 @@ class SidebarToggleButton(QPushButton):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        collapsed = bool(self.property("collapsed"))
+        progress = self._collapse_progress
+        collapsed = progress >= 0.5
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         if self.underMouse() or self.isDown():
             painter.setBrush(QColor("#214F48"))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(rect, 10, 10)
-        icon_x = (self.width() - 24) / 2 if collapsed else 12
+        icon_x = 12.0 * (1.0 - progress) + ((self.width() - 24) / 2.0) * progress
         cy = self.height() / 2
         color = QColor("#D1E0DA")
         pen = QPen(color, 2.0)
@@ -1089,8 +1241,12 @@ class SidebarToggleButton(QPushButton):
             painter.drawPolyline(QPolygonF([
                 QPointF(icon_x + 15.5, cy - 3.5), QPointF(icon_x + 12, cy), QPointF(icon_x + 15.5, cy + 3.5),
             ]))
+            painter.setOpacity(max(0.0, 1.0 - progress * 1.35))
             painter.setFont(self.font())
             painter.setPen(QColor("#C9D9D3"))
-            painter.drawText(QRectF(46, 0, max(0, self.width() - 52), self.height()),
-                             int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), "收起导航")
+            text_left = icon_x + 34.0
+            label = "收起导航"
+            text_rect = QRectF(text_left, 0, max(0.0, self.width() - text_left - 7.0), self.height())
+            if text_rect.width() >= painter.fontMetrics().horizontalAdvance(label) + 2:
+                painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), label)
         painter.end()

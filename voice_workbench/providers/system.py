@@ -60,7 +60,7 @@ class SystemProvider(TTSProvider):
         try:
             proc = run_hidden(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, timeout=20, check=False,
+                capture_output=True, timeout=60, check=False,
             )
             text = proc.stdout.decode("utf-8", "replace").strip()
             if proc.returncode != 0 or not text:
@@ -134,6 +134,11 @@ class SystemProvider(TTSProvider):
                 hint = "请检查声音设置里是否安装了该音色，或在声音库刷新后重选。"
                 raise ProviderError("Windows 系统语音引擎执行失败。" + (f"\n{detail}" if detail else ""), hint)
             rate, channels, duration = wav_info(wav_file)
+            if duration <= 0:
+                raise ProviderError(
+                    "Windows 系统语音没有生成有效音频。",
+                    "所选音色可能不支持当前文本的语言，请换用中文音色或中文文本。",
+                )
             atomic_copy(wav_file, output_path)
         progress(96, "系统 WAV 已生成")
         return AudioArtifact(output_path, self.id, request.voice_id, request.model_id,

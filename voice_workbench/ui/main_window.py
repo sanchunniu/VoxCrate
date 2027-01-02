@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QSize, Qt, QTimer
+from PyQt6.QtCore import QEasingCurve, QSize, Qt, QTimer, QVariantAnimation
 from PyQt6.QtGui import QGuiApplication, QKeySequence, QShortcut
+from PyQt6.QtGui import QRegion
 from PyQt6.QtWidgets import (
-    QButtonGroup, QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton,
+    QButtonGroup, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMainWindow, QPushButton,
     QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -33,7 +34,10 @@ NAV_ITEMS = (
 MIN_WIDTH = 900
 MIN_HEIGHT = 480
 WIDE_SIDEBAR = 232
-COMPACT_SIDEBAR = 204
+# The complete "VOXCRATE · VOICE STUDIO" wordmark is 122 px wide with the
+# shipped YaHei UI font.  Keep enough room for it beside the 52 px brand mark
+# and the 14 px rail margins instead of clipping its last letter at 150% DPI.
+COMPACT_SIDEBAR = 224
 COLLAPSED_SIDEBAR = 74
 WIDE_BREAKPOINT = 1360
 
@@ -61,10 +65,17 @@ class MainWindow(QMainWindow):
             target_w = min(target_w, max(MIN_WIDTH, available.width() - 16))
             target_h = min(target_h, max(MIN_HEIGHT, available.height() - 64))
         self._user_collapsed = bool(getattr(settings, "sidebar_collapsed", False))
-        self._sidebar_collapsed = self._user_collapsed or target_w < WIDE_BREAKPOINT
-        self._last_narrow: bool | None = None
+        # Navigation stays expanded on launch unless the user explicitly left
+        # it collapsed.  Window width must never silently override that choice.
+        self._sidebar_collapsed = self._user_collapsed
+        self._sidebar_progress = 1.0 if self._sidebar_collapsed else 0.0
         self.resize(target_w, target_h)
         self._build_ui()
+        self._sidebar_animation = QVariantAnimation(self)
+        self._sidebar_animation.valueChanged.connect(
+            lambda value: self._set_sidebar_progress(float(value))
+        )
+        self._sidebar_animation.finished.connect(self._on_sidebar_animation_finished)
         self._wire_signals()
         self._install_shortcuts()
         self.navigate("studio")
@@ -113,16 +124,81 @@ class MainWindow(QMainWindow):
         if x != frame.x() or y != frame.y():
             self.move(x, y)
 
-    def _apply_responsive_metrics(self, width: int, height: int) -> None:
+    @staticmethod
+    def _expanded_sidebar_metrics(wide: bool, short: bool, very_short: bool):
+        """Return width, margins, spacing, brand gap and nav height."""
+        if very_short:
+            return (WIDE_SIDEBAR if wide else COMPACT_SIDEBAR), (12, 12, 12, 12), 2, 10, 46
+        if not wide or short:
+            horizontal = 16 if wide else 14
+            return (
+                WIDE_SIDEBAR if wide else COMPACT_SIDEBAR,
+                (horizontal, 16, horizontal, 14),
+                7,
+                20 if wide else 14,
+                48,
+            )
+        return WIDE_SIDEBAR, (18, 24, 18, 20), 7, 24, 48
+
+    def _set_sidebar_progress(self, progress: float, final: bool = False) -> None:
+        """Paint an intermediate expanded/collapsed state (1 = collapsed)."""
+        p = max(0.0, min(1.0, float(progress)))
+        self._sidebar_progress = p
+        expanded_width, margins, spacing, gap, nav_height = self._expanded_sidebar_metrics(
+            self._wide_sidebar, self._short_layout, self._very_short_layout
+        )
+        width = round(COLLAPSED_SIDEBAR + (expanded_width - COLLAPSED_SIDEBAR) * (1.0 - p))
+        self.sidebar.setFixedWidth(width)
+        if final:
+            self.sidebar.clearMask()
+        else:
+            # QGraphicsOpacityEffect paints labels into a temporary surface;
+            # during the slide it may extend wider than the animated frame.
+            # Masking the sidebar keeps all text inside the moving rail.
+            self.sidebar.setMask(QRegion(0, 0, width, max(1, self.sidebar.height())))
+        collapsed_margins = (11, 18, 11, 14)
+        self.sidebar_layout.setContentsMargins(*[
+            round(c + (e - c) * (1.0 - p)) for c, e in zip(collapsed_margins, margins)
+        ])
+        self.sidebar_layout.setSpacing(round(5 + (spacing - 5) * (1.0 - p)))
+        self._brand_gap.setFixedHeight(round(12 + (gap - 12) * (1.0 - p)))
+        self.sidebar_toggle.set_collapse_progress(p)
+        item_height = round(44 + (nav_height - 44) * (1.0 - p))
+        for item in self.nav_buttons.values():
+            item.set_collapse_progress(p)
+            item.setMinimumHeight(item_height)
+        hiding = final and p >= 0.5
+        labels_fit = final or width >= expanded_width - 24
+        for widget, effect in self._sidebar_fade_widgets:
+            allowed = True
+            if widget is self.sidebar_quote and (self._short_layout or self._very_short_layout):
+                allowed = False
+            if widget is self.sidebar_local and self._very_short_layout:
+                allowed = False
+            widget.setVisible(allowed and not hiding and labels_fit)
+            effect.setOpacity(max(0.0, 1.0 - p))
+
+    def _stop_sidebar_animation(self) -> None:
+        if hasattr(self, "_sidebar_animation") and self._sidebar_animation.state() != QVariantAnimation.State.Stopped:
+            self._sidebar_animation.stop()
+
+    def _animate_sidebar_to(self, target: float) -> None:
+        start = self._sidebar_progress
+        self._stop_sidebar_animation()
+        if abs(target - start) < 0.001:
+            self._set_sidebar_progress(target, final=True)
+            return
+        self._sidebar_animation.setStartValue(float(start))
+        self._sidebar_animation.setEndValue(float(target))
+        self._sidebar_animation.setDuration(max(90, round(220 * abs(target - start))))
+        self._sidebar_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._sidebar_animation.start()
+
+    def _on_sidebar_animation_finished(self) -> None:
+        self._set_sidebar_progress(1.0 if self._sidebar_collapsed else 0.0, final=True)
+
+    def _apply_responsive_metrics(self, width: int, height: int, animate: bool = False) -> None:
         wide = width >= WIDE_BREAKPOINT
-        narrow = not wide
-        if self._last_narrow is None:
-            self._last_narrow = narrow
-            if narrow:
-                self._sidebar_collapsed = True
-        elif self._last_narrow != narrow:
-            self._last_narrow = narrow
-            self._sidebar_collapsed = True if narrow else self._user_collapsed
         short = height < 660
         very_short = height < 560
         collapsed = self._sidebar_collapsed
@@ -131,49 +207,24 @@ class MainWindow(QMainWindow):
             return
         self._metrics_key = key
         self._wide_sidebar = wide
-        if collapsed:
-            self.sidebar.setFixedWidth(COLLAPSED_SIDEBAR)
-            self.sidebar_layout.setContentsMargins(11, 18, 11, 14)
-            self.sidebar_layout.setSpacing(5)
-            self._brand_gap.setFixedHeight(12)
-        elif very_short:
-            self.sidebar.setFixedWidth(WIDE_SIDEBAR if wide else COMPACT_SIDEBAR)
-            self.sidebar_layout.setContentsMargins(12, 12, 12, 12)
-            self.sidebar_layout.setSpacing(2)
-            self._brand_gap.setFixedHeight(10)
-        elif not wide or short:
-            self.sidebar.setFixedWidth(WIDE_SIDEBAR if wide else COMPACT_SIDEBAR)
-            horizontal = 18 if wide else 14
-            self.sidebar_layout.setContentsMargins(16 if wide else horizontal, 16, 16 if wide else horizontal, 14)
-            self.sidebar_layout.setSpacing(7)
-            self._brand_gap.setFixedHeight(14 if not wide else 20)
+        self._short_layout = short
+        self._very_short_layout = very_short
+        target = 1.0 if collapsed else 0.0
+        if animate and self.isVisible() and hasattr(self, "_sidebar_animation"):
+            self._animate_sidebar_to(target)
         else:
-            self.sidebar.setFixedWidth(WIDE_SIDEBAR)
-            self.sidebar_layout.setContentsMargins(18, 24, 18, 20)
-            self.sidebar_layout.setSpacing(7)
-            self._brand_gap.setFixedHeight(24)
-        nav_height = 44 if collapsed else (46 if very_short else 48)
-        for item in self.nav_buttons.values():
-            item.set_collapsed(collapsed)
-            item.setMinimumHeight(nav_height)
-        for section in self._section_labels:
-            section.setVisible(not collapsed)
-        self.brand_name.setVisible(not collapsed)
-        self.brand_tag.setVisible(not collapsed)
-        self.sidebar_toggle.set_collapsed(collapsed)
-        self.sidebar_quote.setVisible(not collapsed and not (short or very_short))
-        self.sidebar_local.setVisible(not collapsed and not very_short)
+            self._stop_sidebar_animation()
+            self._set_sidebar_progress(target, final=True)
 
     def _toggle_sidebar(self) -> None:
         self._sidebar_collapsed = not self._sidebar_collapsed
         self._user_collapsed = self._sidebar_collapsed
         self.service.settings.sidebar_collapsed = self._sidebar_collapsed
-        self._last_narrow = self.width() < WIDE_BREAKPOINT
         try:
             self.service.save_settings()
         except OSError:
             pass
-        self._apply_responsive_metrics(self.width(), self.height())
+        self._apply_responsive_metrics(self.width(), self.height(), animate=True)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -251,6 +302,18 @@ class MainWindow(QMainWindow):
         self.sidebar_local = QLabel("本地保存 · 凭据隔离")
         self.sidebar_local.setObjectName("SidebarFoot")
         side.addWidget(self.sidebar_local)
+        self._sidebar_fade_widgets: list[tuple[QLabel, QGraphicsOpacityEffect]] = []
+        for widget in (
+            self.brand_name,
+            self.brand_tag,
+            *self._section_labels,
+            self.sidebar_quote,
+            self.sidebar_local,
+        ):
+            effect = QGraphicsOpacityEffect(widget)
+            effect.setOpacity(1.0)
+            widget.setGraphicsEffect(effect)
+            self._sidebar_fade_widgets.append((widget, effect))
         layout.addWidget(self.sidebar)
 
         self.stack = QStackedWidget()
@@ -323,6 +386,7 @@ class MainWindow(QMainWindow):
             event.accept()
             return
         self._closing = True
+        self._stop_sidebar_animation()
         try:
             self.studio.save_draft()
             self.service.settings.window_width = self.width()

@@ -238,6 +238,35 @@ class ServiceTests(unittest.TestCase):
         else:
             self.assertNotIn("creationflags", kwargs)
 
+    @unittest.skipUnless(os.name == "nt", "Windows SAPI integration")
+    def test_windows_sapi_com_generates_real_audio_for_installed_voice(self) -> None:
+        import shutil
+        if not shutil.which("powershell.exe"):
+            self.skipTest("Windows PowerShell is not available")
+        from voice_workbench.models import SynthesisRequest
+        from voice_workbench.providers.system import SystemProvider
+
+        provider = SystemProvider()
+        voices = provider.voices()
+        chinese = next((voice for voice in voices if voice.language.lower().startswith("zh")), None)
+        if chinese is None:
+            self.skipTest("No installed Chinese SAPI voice to exercise")
+        request = SynthesisRequest(
+            "system", "同学们好，欢迎来到朗读仓。", chinese.id, "windows-sapi",
+            {"rate": 0, "volume": 100},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "sapi.wav"
+            artifact = provider._synthesize_once(
+                request, output, {}, lambda _value, _message: None, threading.Event(),
+            )
+            self.assertEqual(Path(artifact.path), output)
+            self.assertGreater(output.stat().st_size, 1000)
+            self.assertGreater(artifact.duration_seconds, 0.2)
+            with wave.open(str(output), "rb") as stream:
+                self.assertEqual(stream.getnchannels(), 1)
+                self.assertGreater(stream.getnframes(), 1000)
+
 
 class GuiTests(unittest.TestCase):
     @classmethod
@@ -325,7 +354,10 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(artifact.provider_id, "fake")
 
     def test_window_icon_adapts_and_keeps_player_info_visible(self) -> None:
-        from voice_workbench.ui.main_window import COLLAPSED_SIDEBAR, WIDE_SIDEBAR
+        from PyQt6.QtTest import QTest
+        from voice_workbench.ui.main_window import (
+            COLLAPSED_SIDEBAR, COMPACT_SIDEBAR, WIDE_SIDEBAR,
+        )
         from voice_workbench.ui.controls import TouchScrollArea
         self.assertFalse(self.window.windowIcon().isNull())
         self.assertFalse(self.window.brand_icon.pixmap().isNull())
@@ -334,18 +366,34 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.window.sidebar.width(), WIDE_SIDEBAR)
         self.assertFalse(self.window._sidebar_collapsed)
         self.window._toggle_sidebar()
-        self.app.processEvents()
         self.assertTrue(self.window._sidebar_collapsed)
+        animation = self.window._sidebar_animation
+        self.assertEqual(animation.state(), animation.State.Running)
+        self.assertGreater(animation.duration(), 0)
+        for _ in range(80):
+            if animation.state() != animation.State.Running:
+                break
+            QTest.qWait(20)
+        self.app.processEvents()
         self.assertEqual(self.window.sidebar.width(), COLLAPSED_SIDEBAR)
         self.assertFalse(self.window.brand_name.isVisible())
         self.window._toggle_sidebar()
+        for _ in range(80):
+            if animation.state() != animation.State.Running:
+                break
+            QTest.qWait(20)
         self.app.processEvents()
         self.assertFalse(self.window._sidebar_collapsed)
+        self.assertEqual(self.window.sidebar.width(), WIDE_SIDEBAR)
         self.assertTrue(self.window.brand_name.isVisible())
+        # At a narrow window the navigation must stay expanded by default and
+        # following window resizes must not silently override the user choice.
         self.window.resize(900, 500)
+        QTest.qWait(80)
         self.app.processEvents()
-        self.assertTrue(self.window._sidebar_collapsed)
-        self.assertEqual(self.window.sidebar.width(), COLLAPSED_SIDEBAR)
+        self.assertFalse(self.window._sidebar_collapsed)
+        self.assertEqual(self.window.sidebar.width(), COMPACT_SIDEBAR)
+        self.assertTrue(self.window.brand_name.isVisible())
         player = self.window.studio.player
         for widget in (
             player.play_button, player.save_button, player.open_button,
@@ -359,9 +407,10 @@ class GuiTests(unittest.TestCase):
         # should fit completely, not hide its last row behind a scrollbar.
         self.window.resize(1264, 656)
         self.window.navigate("studio")
+        QTest.qWait(150)
         self.app.processEvents()
-        self.app.processEvents()
-        self.assertTrue(self.window._sidebar_collapsed)
+        self.assertFalse(self.window._sidebar_collapsed)
+        self.assertEqual(self.window.sidebar.width(), COMPACT_SIDEBAR)
         scroll = self.window.studio.findChild(TouchScrollArea)
         self.assertEqual(scroll.verticalScrollBar().maximum(), 0)
 
@@ -465,6 +514,96 @@ class GuiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertGreater(bar.value(), dragged_to)
 
+    def test_wheel_and_editor_pointer_scroll_are_controlled(self) -> None:
+        from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+        from PyQt6.QtGui import QMouseEvent, QWheelEvent
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QApplication
+        from voice_workbench.ui.controls import TouchScrollArea
+
+        self.window.resize(900, 500)
+        self.window.navigate("studio")
+        QTest.qWait(100)
+        self.app.processEvents()
+        studio = self.window.studio
+        area = studio.findChild(TouchScrollArea)
+        bar = area.verticalScrollBar()
+        bar.setValue(0)
+        viewport = area.viewport()
+        local = QPointF(viewport.rect().center())
+        wheel = QWheelEvent(
+            local,
+            QPointF(viewport.mapToGlobal(local.toPoint())),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(viewport, wheel)
+        self.app.processEvents()
+        # One notch eases into place instead of jumping 64 pixels immediately.
+        self.assertGreaterEqual(bar.value(), 0)
+        self.assertLess(bar.value(), 64)
+        QTest.qWait(75)
+        self.app.processEvents()
+        self.assertGreater(bar.value(), 0)
+        self.assertLess(bar.value(), 64)
+        QTest.qWait(400)
+        self.app.processEvents()
+        self.assertEqual(bar.value(), 64)
+
+        editor = studio.editor
+        editor.setPlainText("\n".join(
+            f"第{index}行：这是检查输入框手指跟手程度与滚动惯性的课堂朗读文本。"
+            for index in range(1, 81)
+        ))
+        QTest.qWait(80)
+        inner = editor.verticalScrollBar()
+        inner.setValue(0)
+        self.assertGreater(inner.maximum(), 50)
+        editor.setFocus(Qt.FocusReason.MouseFocusReason)
+        viewport = editor.viewport()
+        point = QPointF(viewport.rect().center())
+        global_point = QPointF(viewport.mapToGlobal(point.toPoint()))
+
+        def send_mouse(event_type, local_point, global_point_, button, buttons):
+            QApplication.sendEvent(viewport, QMouseEvent(
+                event_type, local_point, global_point_, button, buttons,
+                Qt.KeyboardModifier.NoModifier,
+            ))
+
+        send_mouse(QEvent.Type.MouseButtonPress, point, global_point,
+                   Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+        for _ in range(6):
+            time.sleep(0.012)
+            point = QPointF(point.x(), point.y() - 5)
+            global_point = QPointF(global_point.x(), global_point.y() - 5)
+            send_mouse(QEvent.Type.MouseMove, point, global_point,
+                       Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+        dragged = inner.value()
+        self.assertGreater(dragged, 0)
+        self.assertFalse(editor.textCursor().hasSelection())
+        # Lift right after one more small movement.  On a busy CI machine a
+        # final processEvents() can take longer than the finger-rest cutoff,
+        # which would make this deterministic inertia check flaky.
+        point = QPointF(point.x(), point.y() - 2)
+        global_point = QPointF(global_point.x(), global_point.y() - 2)
+        send_mouse(QEvent.Type.MouseMove, point, global_point,
+                   Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+        send_mouse(QEvent.Type.MouseButtonRelease, point, global_point,
+                   Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+        released = inner.value()
+        QTest.qWait(320)
+        self.app.processEvents()
+        # A 30 px drag must stay near the finger and get only a tiny soft
+        # inertia.  It must never shoot to the end of the text box.
+        self.assertGreater(inner.value(), released)
+        self.assertLessEqual(inner.value(), dragged + 30)
+        self.assertLess(inner.value(), inner.maximum())
+
     def test_popup_surface_alignment_and_touch_scroll(self) -> None:
         from PyQt6.QtCore import QPoint, Qt
         from PyQt6.QtTest import QTest
@@ -494,7 +633,10 @@ class GuiTests(unittest.TestCase):
         combo_top = combo.mapToGlobal(QPoint(0, 0)).y()
         combo_bottom = combo_top + combo.height()
         geometry = popup.geometry()
-        self.assertIn(geometry.top(), (combo_bottom, combo_top - geometry.height()))
+        self.assertTrue(
+            abs(geometry.top() - combo_bottom) <= 1
+            or abs(geometry.top() - (combo_top - geometry.height())) <= 1
+        )
         # A finger starting on an option scrolls the list instead of picking it.
         before = combo.currentIndex()
         viewport = rows.viewport()

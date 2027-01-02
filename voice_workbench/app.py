@@ -24,6 +24,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.version:
         print(f"{APP_NAME} {__version__}")
         return 0
+    if os.name == "nt":
+        # This must happen before Qt (or any visible window) initialises.  With
+        # a stable AppUserModelID Windows groups the process under VoxCrate and
+        # asks it for its icon, instead of inheriting the generic Python icon.
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "VoxCrate.VoiceWorkbench.1"
+            )
+        except (AttributeError, OSError):
+            pass
     try:
         from PyQt6.QtCore import Qt
         from PyQt6.QtGui import QGuiApplication
@@ -34,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     from .service import WorkbenchService
     from .ui.main_window import MainWindow
     from .ui.theme import apply_theme
-    from .resources import app_icon
+    from .resources import app_icon, resource_path
 
     # Qt 6 is already DPI-aware. PassThrough keeps fractional Windows scaling
     # (125%, 150%) crisp instead of rounding it to 100% or 200%.
@@ -47,15 +57,6 @@ def main(argv: list[str] | None = None) -> int:
     app.setOrganizationName("ClassroomVoiceStudio")
     app.setDesktopFileName("VoxCrate")
     app.setWindowIcon(app_icon())
-    if os.name == "nt":
-        # Give the frozen process its own taskbar identity so Windows uses the
-        # VoxCrate icon instead of the generic python.exe group.
-        try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "VoxCrate.VoiceWorkbench.1"
-            )
-        except (AttributeError, OSError):
-            pass
     apply_theme(app)
     try:
         service = WorkbenchService()
@@ -64,6 +65,36 @@ def main(argv: list[str] | None = None) -> int:
         QMessageBox.critical(None, "朗读仓启动失败", f"初始化工作台时出错：{type(exc).__name__}: {exc}")
         return 1
     window.show()
+    native_icon_handles: list[int] = []
+    if os.name == "nt":
+        # Qt's QIcon reaches the title bar, but Windows 11 may still draw the
+        # generic toolkit icon on the taskbar for a custom AppUserModelID.
+        # Give the native window the same .ico HICONs explicitly as well.
+        try:
+            from ctypes import wintypes
+
+            icon_file = str(resource_path("VoxCrate.ico"))
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT,
+            ]
+            user32.LoadImageW.restype = wintypes.HANDLE
+            user32.SendMessageW.argtypes = [
+                wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+            ]
+            user32.SendMessageW.restype = ctypes.c_ssize_t
+            hwnd = wintypes.HWND(int(window.winId()))
+            for slot, size in ((1, 32), (0, 16)):  # ICON_BIG, ICON_SMALL
+                handle = user32.LoadImageW(
+                    None, icon_file, 1, size, size, 0x0010  # IMAGE_ICON, LR_LOADFROMFILE
+                )
+                if handle:
+                    user32.SendMessageW(hwnd, 0x0080, slot, handle)  # WM_SETICON
+                    native_icon_handles.append(int(handle))
+            window._native_taskbar_icons = native_icon_handles
+        except (AttributeError, OSError, ctypes.ArgumentError):
+            pass
     return app.exec()
 
 
